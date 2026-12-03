@@ -130,7 +130,17 @@ const box = await evaluate(`(() => { ${PAGE_HELPERS}
   if (!el) return null;
   el.scrollIntoView({ block: "center" });
   const r = el.getBoundingClientRect();
-  return { x: r.left + Math.min(40, r.width / 2), y: r.top + r.height / 2 };
+  const candidates = [
+    { x: r.left + Math.min(40, r.width / 2), y: r.top + r.height / 2 },
+    { x: r.right - Math.min(8, r.width / 4), y: r.bottom - Math.min(8, r.height / 4) },
+    { x: r.left + Math.min(6, r.width / 4), y: r.top + Math.min(6, r.height / 4) },
+    { x: r.right - Math.min(8, r.width / 4), y: r.top + Math.min(6, r.height / 4) },
+  ];
+  for (const pt of candidates) {
+    const hit = document.elementFromPoint(pt.x, pt.y);
+    if (hit && !hit.closest(".rm-page-ref--link, .rm-block-ref, a")) return pt;
+  }
+  return candidates[0];
 })()`);
 if (!box) fail("composer not found");
 for (const type of ["mousePressed", "mouseReleased"]) {
