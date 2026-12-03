@@ -191,7 +191,7 @@ export function createSettingsPanel({
     settings.push({
       id: extensionEnabledSettingId(ext.key),
       name: `${ext.name} — expose tools`,
-      description: `Allow AI surfaces to discover and run read-only tools from ${ext.key} (${counts}).`,
+      description: `Let AI surfaces (Local MCP and the built-in chat bridge) discover and run tools from ${ext.key} (${counts}). Turning this off hides both its reading and writing tools.`,
       action: {
         type: "switch",
         onChange: (event) => {
@@ -203,8 +203,8 @@ export function createSettingsPanel({
       id: extensionWriteSettingId(ext.key),
       name: `${ext.name} — allow writing tools`,
       description: ext.writeCount > 0
-        ? `Allow run_tool to invoke ${ext.writeCount} non-read-only tool${ext.writeCount === 1 ? "" : "s"} from ${ext.key}. Default off.`
-        : `Allow run_tool to invoke non-read-only tools from ${ext.key} if any are added later. Default off.`,
+        ? `Allow Local MCP (run_tool) and the built-in chat bridge to invoke ${ext.writeCount} non-read-only tool${ext.writeCount === 1 ? "" : "s"} from ${ext.key}. Default off.`
+        : `Allow Local MCP (run_tool) and the built-in chat bridge to invoke non-read-only tools from ${ext.key} if any are added later. Default off.`,
       action: {
         type: "switch",
         onChange: (event) => {

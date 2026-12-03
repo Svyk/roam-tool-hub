@@ -4,6 +4,34 @@ All notable changes to this project follow [Keep a Changelog](https://keepachang
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- Always-available `run_extension_tool` chat dispatcher so tools registered or switched on mid-turn can run immediately in the same turn instead of hitting a next-message dead end, gated by the same access checks and bound, single-use write confirmation tokens as direct calls.
+- Browse/inspection modes on `find_extension_tools`: `load: false` (returns extension directory and tool summaries without loading schemas), `include_guide: true`, `offset` pagination, compact parameter signatures (`params`), switched-off write tool diagnostics (`disabled`), and `callable_via: "run_extension_tool"` for unoffered tools.
+- Extended registry convention: optional `keywords` and `examples` (extension and tool level), explicit `destructive: true` / `confirm: "always"` overrides, and metadata/guide-only entries (`nativeExtension`, no tools required) that attach guides and keywords to native `extensionAPI.ai` extensions.
+- Schema argument coercion (`coerceArgsToSchema`) and parameter summaries (`formatSchemaSummary`) shared across Local MCP and built-in chat (including native AI tools in chat), with surface-aware error text and `expectedParams` self-correction hints.
+- Conversational follow-up continuity (`activeExtensions`) and idle loaded-tool pruning across multi-turn chats.
+- Diagnostic turn trace ring buffer (`window.__roamToolHubChatBridge.trace`, max 50 entries, cleared on detach) surfaced in `scripts/dev/chat-driver.mjs`.
+- Standalone 103-prompt natural-language evaluation corpus (`test/chat-matcher-corpus.test.js`) covering 13 real Roam extensions, everyday traps, follow-up scripts, default writes-off scenarios, and safety invariants (100/103 passing).
+
+### Changed
+
+- Reworked the built-in chat matcher (`src/chat-catalog.js`) with a conservative English stemmer (replacing the over-broad prefix rule), inverted index with catalog-size-independent normalized IDF, Unicode tokenization, catalog-derived 2-letter tokens (`HQ`, `T3`), schema `enum`/`const` and guide/keyword indexing, read-intent vs write-intent ranking, destructive-tool preload guard (with bulk-only intent handling), and general-English domain/action synonyms.
+- Switched-off writing tools and write-only extensions now remain visible as metadata in the chat index, `find_extension_tools`, and preload turn hints so the chat can name the exact Tool Hub setting (`<Name> — allow writing tools`) instead of falling back to hand-written markup or refusing silently.
+- Prompt section (`renderIndexSection`) keeps per-extension blocks static for prompt-cache stability, places loaded guides and per-turn hints at the end, and enforces a strict 4,800-character total cap.
+- `roam/agent guidelines` index heading now adapts automatically when the built-in chat bridge is switched on or off, eliminating the contradiction that previously told Cmd-J chat to ignore Tool Hub.
+- Multi-tool extensions without an explicit `description` now synthesize capability-based summaries, and `truncateText` breaks cleanly at word boundaries.
+- Clarified Tool Hub settings descriptions for `expose tools` and `allow writing tools` to state that they apply to both Local MCP and the built-in chat bridge.
+
+### Fixed
+
+- Bound write confirmation tokens to `(conversation, tool id, canonical normalized arguments)` with a 30-second single-use expiry across both direct write tools and `run_extension_tool`, and normalized JSON-string arguments before showing the confirm dialog so displayed arguments always match executed arguments.
+- Honored `confirm: "always"` even on `readOnly: true` tools, cleared in-chat approvals on `detach()` and when an extension's write state changes, and stopped raw tool aliases from shadowing `ROAM_CHAT_TOOL_NAMES`.
+- Guaranteed `sanitizeSchemaForProvider` stays within 4,000 characters (while preserving full `validationParameters` for Tool Hub validation) and fixed `stripDanglingRefs` not to corrupt literal `$ref` property names or `default`/`const`/`enum`/`examples` values.
+- Merged `modelTools.add` when Roam supplies `modelTools` without an `add` array, forwarded `abortSignal` and chat context to registry tools, and rejected `native:` registry keys.
+
 ## [0.4.1] - 2026-11-27
 
 ### Changed

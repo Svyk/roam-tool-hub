@@ -6,7 +6,13 @@ import {
   MAX_RESULT_CHARS,
 } from "./constants.js";
 import { defaultRegistryGetter, readRegistrySnapshot, safeSlice } from "./registry.js";
-import { isPlainObject, validateAgainstSchema } from "./schema-validator.js";
+import {
+  coerceArgsToSchema,
+  extractSchemaEnumStrings,
+  formatSchemaSummary,
+  isPlainObject,
+  validateAgainstSchema,
+} from "./schema-validator.js";
 import { isExtensionEnabled, isExtensionWriteEnabled } from "./settings.js";
 
 export const HUB_TOOL_NAMES = Object.freeze([
@@ -93,7 +99,15 @@ async function invokeWithAttribution(tool, args, context) {
   return await pending;
 }
 
-function matchesQuery(tool, query) {
+function safeEnumStrings(schema) {
+  try {
+    return extractSchemaEnumStrings(schema);
+  } catch {
+    return [];
+  }
+}
+
+function matchesQuery(tool, query, ext) {
   const tokens = String(query ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return true;
   const haystack = [
@@ -102,8 +116,21 @@ function matchesQuery(tool, query) {
     tool.extensionKey,
     tool.extensionName,
     tool.description,
+    ...(Array.isArray(tool.keywords) ? tool.keywords : []),
+    ext?.description || "",
+    ext?.guide || "",
+    ...(Array.isArray(ext?.keywords) ? ext.keywords : []),
+    ...safeEnumStrings(tool.parameters),
   ].join(" ").toLowerCase();
   return tokens.every((token) => haystack.includes(token));
+}
+
+function safeSchemaSummary(schema) {
+  try {
+    return formatSchemaSummary(schema);
+  } catch {
+    return "(parameters unavailable)";
+  }
 }
 
 function matchesExtensionFilter(ext, filter) {
@@ -132,7 +159,8 @@ export function createHubTools({
     return snapshot.extensions.filter((ext) => isExtensionEnabled(extensionAPI, ext.key));
   }
 
-  async function executeRegistryTool(args, context, { readOnlyOnly }) {
+  async function executeRegistryTool(args, context, { readOnlyOnly = false, surface = "mcp" } = {}) {
+    const chat = surface === "chat";
     const toolId = typeof args?.tool === "string" ? args.tool.trim() : "";
     if (!toolId) {
       return { tool: toolId, code: "invalid-tool-id", error: "tool id (<extKey>/<toolName>) is required." };
@@ -144,7 +172,9 @@ export function createHubTools({
       return {
         tool: toolId,
         code: "tool-not-found",
-        error: `Tool "${toolId}" was not found. Call list_extensions or find_tools to see available tools.`,
+        error: chat
+          ? `Tool "${toolId}" was not found. Call find_extension_tools to see available tools.`
+          : `Tool "${toolId}" was not found. Call list_extensions or find_tools to see available tools.`,
       };
     }
 
@@ -152,7 +182,9 @@ export function createHubTools({
       return {
         tool: toolId,
         code: "extension-disabled",
-        error: `Extension "${tool.extensionName}" (${tool.extensionKey}) is disabled in Tool Hub settings.`,
+        error: chat
+          ? `Extension "${tool.extensionName}" is disabled. Ask the user to enable "${tool.extensionName} — expose tools" in Roam Settings → Tool Hub.`
+          : `Extension "${tool.extensionName}" (${tool.extensionKey}) is disabled in Tool Hub settings.`,
       };
     }
 
@@ -160,7 +192,9 @@ export function createHubTools({
       return {
         tool: toolId,
         code: "read-only-required",
-        error: `Tool "${toolId}" is not marked readOnly: true and cannot run through run_read_tool. Use run_tool on an edit-scoped connection if writing tools are allowed for ${tool.extensionKey}.`,
+        error: chat
+          ? "This conversation has read-only access to the graph."
+          : `Tool "${toolId}" is not marked readOnly: true and cannot run through run_read_tool. Use run_tool on an edit-scoped connection if writing tools are allowed for ${tool.extensionKey}.`,
       };
     }
 
@@ -168,16 +202,32 @@ export function createHubTools({
       return {
         tool: toolId,
         code: "write-disabled",
-        error: `Writing tools are disabled for "${tool.extensionName}" (${tool.extensionKey}). Enable "${tool.extensionName} — allow writing tools" in Tool Hub settings to run "${toolId}".`,
+        error: chat
+          ? `Writing tools are switched off for "${tool.extensionName}". Tell the user to turn on "${tool.extensionName} — allow writing tools" in Roam Settings → Tool Hub.`
+          : `Writing tools are disabled for "${tool.extensionName}" (${tool.extensionKey}). Enable "${tool.extensionName} — allow writing tools" in Tool Hub settings to run "${toolId}".`,
       };
     }
 
-    const toolArgs = args?.args === undefined ? {} : args.args;
+    const rawToolArgs = args?.args === undefined ? {} : args.args;
+    let toolArgs;
+    let coerced;
+    try {
+      ({ value: toolArgs, coerced } = coerceArgsToSchema(rawToolArgs, tool.parameters));
+    } catch (error) {
+      return {
+        tool: toolId,
+        code: "schema-error",
+        error: `Parameter schema for "${toolId}" could not be applied: ${formatError(error)}`,
+      };
+    }
+
     if (!isPlainObject(toolArgs)) {
+      const expectedParams = safeSchemaSummary(tool.parameters);
       return {
         tool: toolId,
         code: "validation-failed",
-        error: `Invalid arguments for "${toolId}": args must be a plain object.`,
+        error: `Invalid arguments for "${toolId}": args must be a plain object. Expected parameters: ${expectedParams}`,
+        expectedParams,
       };
     }
 
@@ -192,17 +242,20 @@ export function createHubTools({
       };
     }
     if (!validation.valid) {
+      const expectedParams = safeSchemaSummary(tool.parameters);
       return {
         tool: toolId,
         code: "validation-failed",
-        error: `Arguments failed schema validation for "${toolId}": ${validation.errors.join("; ")}`,
+        error: `Arguments failed schema validation for "${toolId}": ${validation.errors.join("; ")}. Expected parameters: ${expectedParams}`,
         validationErrors: validation.errors,
+        expectedParams,
       };
     }
 
+    let envelope;
     try {
       const rawResult = await invokeWithAttribution(tool, toolArgs, context);
-      return finalizeToolResult(toolId, rawResult, maxResultChars);
+      envelope = finalizeToolResult(toolId, rawResult, maxResultChars);
     } catch (error) {
       return {
         tool: toolId,
@@ -210,6 +263,10 @@ export function createHubTools({
         error: `Tool "${toolId}" threw an error: ${formatError(error)}`,
       };
     }
+    if (coerced.length > 0 && envelope && typeof envelope === "object" && !envelope.code) {
+      envelope.coerced = coerced;
+    }
+    return envelope;
   }
 
   const list_extensions = {
@@ -263,7 +320,7 @@ export function createHubTools({
         },
         query: {
           type: "string",
-          description: "Optional keywords matched against tool id, name, description, and extension.",
+          description: "Optional keywords matched against tool names, descriptions, keywords, enum values, and extension guides.",
         },
         limit: {
           type: "integer",
@@ -287,7 +344,7 @@ export function createHubTools({
         if (args?.extension && !matchesExtensionFilter(ext, args.extension)) continue;
         const writeEnabled = isExtensionWriteEnabled(extensionAPI, ext.key);
         for (const tool of ext.tools) {
-          if (args?.query && !matchesQuery(tool, args.query)) continue;
+          if (args?.query && !matchesQuery(tool, args.query, ext)) continue;
           matched.push({
             id: tool.id,
             extension: ext.key,
@@ -383,10 +440,17 @@ export function createHubTools({
           description: tool.description,
           readOnly: tool.readOnly,
           writeEnabled: isExtensionWriteEnabled(extensionAPI, tool.extensionKey),
+          paramsSummary: safeSchemaSummary(tool.parameters),
           parameters: safeParameters,
         });
       }
       const response = { tools };
+      const guides = {};
+      for (const row of tools) {
+        const guide = snapshot.byKey.get(row.extension)?.guide;
+        if (guide) guides[row.extension] = guide;
+      }
+      if (Object.keys(guides).length > 0) response.guides = guides;
       if (errors.length > 0) response.errors = errors;
       return response;
     },
@@ -439,6 +503,13 @@ export function createHubTools({
     },
     handler(args, context) {
       return executeRegistryTool(args, context, { readOnlyOnly: false });
+    },
+    /**
+     * Same gates as handler, with error wording for the given surface ("mcp" or "chat").
+     * Options: { surface = "mcp", readOnlyOnly = false }.
+     */
+    executeForSurface(args, context, { surface = "mcp", readOnlyOnly = false } = {}) {
+      return executeRegistryTool(args, context, { readOnlyOnly, surface });
     },
   };
 

@@ -24,11 +24,11 @@ Agents discover tools in order: `list_extensions` or `find_tools` → `describe_
 - **Result size cap**: Thrown errors and rejected promises are caught and returned as `{ tool, code, error }`. Serialized results above 40,000 characters are truncated with `truncated: true`, `originalChars`, `maxChars`, and a note.
 - **Write attribution limit**: Tool Hub invokes registry tools via `context.asTokenUser(() => tool.execute(args, context))` and awaits the returned value outside `asTokenUser`. Per Roam's `extensionAPI.ai` contract, synchronous writes issued before the tool's first `await` are attributed to the AI user; writes made after a tool's first `await` are attributed to the logged-in user unless the target tool uses the passed `context.tokenUserUid` (`user-uid`). This is a known limit of the `window.RoamExtensionTools` convention.
 - **Zero typing overhead**: Tool Hub registers no `keydown` listeners, no polling timers, and at most one command palette entry (`Tool Hub: Refresh registry & settings`). The registry is re-read on demand when a tool or refresh runs.
-- **Optional guidelines index**: Enable **Publish index on roam/agent guidelines** in Settings to maintain one generated summary block on `[[roam/agent guidelines]]` (upserted by stored block UID, written only when text changes, never touching other blocks). The heading explicitly scopes it to Local MCP (`call_extension_tool`) clients so Roam's built-in `Cmd-J` chat ignores it and writes normal Roam blocks/tables directly. Above 20 enabled extensions, it writes grouped counts and points to `list_extensions`. Turning the setting off deletes that block; unloading the extension leaves it intact so reloads do not churn the page. Default is OFF so graphs are not modified until opted in.
+- **Optional guidelines index**: Enable **Publish index on roam/agent guidelines** in Settings to maintain one generated summary block on `[[roam/agent guidelines]]` (upserted by stored block UID, written only when text changes, never touching other blocks). When the built-in chat bridge is off, the heading scopes it to Local MCP (`call_extension_tool`) clients so `Cmd-J` chat ignores it; when the bridge is on, the heading updates automatically to cover both built-in chat and Local MCP. Above 20 enabled extensions, it writes grouped counts and points to `list_extensions`. Turning the setting off deletes that block; unloading the extension leaves it intact so reloads do not churn the page. Default is OFF so graphs are not modified until opted in.
 
 ## Built-in chat bridge (experimental)
 
-Roam's built-in chat (Cmd-J, Ask AI on a block) cannot call extension tools on its own. The bridge adds them. It installs Tool Hub as a second extension in the chat's own runtime, `window.PiHarness`. The chat then sees one small tool, `find_extension_tools`, and loads other tools through it when a request needs them.
+Roam's built-in chat (Cmd-J, Ask AI on a block) cannot call extension tools on its own. The bridge adds them. It installs Tool Hub as a second extension in the chat's own runtime, `window.PiHarness`. The chat sees two small always-available tools — `find_extension_tools` (browse, search, inspect, and load deferred tools with their guides and parameter summaries) and `run_extension_tool` (fallback dispatcher for tools newly enabled or registered mid-turn) — while keeping every extension's full schema deferred until needed.
 
 To turn it on, open Settings, then the Tool Hub tab, and switch on **Built-in chat bridge (experimental)**. The line under the switch shows the state:
 
@@ -36,19 +36,26 @@ To turn it on, open Settings, then the Tool Hub tab, and switch on **Built-in ch
 - `On. Attaches at the next chat turn.` The bridge is ready. Send one chat message.
 - `On and attached: N tools from M extensions.` It works. `Confirmed in a chat turn.` is added once a real turn has used it.
 
-**Chat: load matching tools automatically** puts the tools that match your message in front of the model before it asks. It is on by default.
+**Chat: load matching tools automatically** puts the tools that match your message in front of the model before it asks, including follow-up continuity inside the conversation's active extension and read-intent vs write-intent ranking. It is on by default. When a request matches a switched-off writing tool, the chat is informed which setting (`<Extension> — allow writing tools`) to suggest rather than silently falling back to hand-written markup.
 
-Reading tools run when the chat calls them. A tool that changes the graph first opens a dialog with its name and arguments. Choose **Deny**, **Allow `<Extension>` in this chat**, or **Allow once**. Allowing an extension in a chat lasts only for that conversation and is not saved across reloads. Tools that delete, clear, restore, archive, or change things in bulk always ask with only **Deny** and **Allow once**, even after in-chat approval or with the Settings switch on. The dialog has no default button, so a stray Enter does not approve anything. A chat that cannot edit the graph never gets writing tools. Each extension also has a **chat may change the graph without asking** switch in Settings. It is off by default. Turn it on only for extensions you trust.
+Reading tools run when the chat calls them (unless marked `confirm: "always"`). A tool that changes the graph first opens a dialog with its name and normalized arguments. Choose **Deny**, **Allow `<Extension>` in this chat**, or **Allow once**. Allowing an extension in a chat lasts only for that conversation, clears if you toggle the bridge or that extension's write switch, and is not saved across reloads. Tools that delete, clear, restore, archive, change things in bulk, or declare `destructive: true` / `confirm: "always"` always ask with only **Deny** and **Allow once**, even after in-chat approval or with the Settings switch on. Confirmation approvals are bound to the conversation, tool, and normalized arguments as single-use tokens. The dialog has no default button, so a stray Enter does not approve anything. A chat that cannot edit the graph never gets writing tools. Each extension also has a **chat may change the graph without asking** switch in Settings. It is off by default. Turn it on only for extensions you trust.
 
 The bridge uses a part of Roam that is not documented. It checks the runtime before it changes anything. If Roam changes that runtime, the bridge turns itself off, the setting line says why, and the chat works as before. Remove the bridge once Roam lets extension tools into the built-in chat.
 
-### Guide field
+### Registry metadata (`guide`, `keywords`, `examples`, `nativeExtension`)
 
-An entry in `window.RoamExtensionTools` may carry a `guide` string of up to 900 characters. Use it for what a model cannot read from the tool schemas: how the extension stores its data, which tool to reach for first, and what not to write by hand. The chat gets the guide with the first tool it loads from that extension. `list_extensions` and `find_tools` return it as well.
+An entry in `window.RoamExtensionTools` may carry:
+
+- `guide`: up to 900 characters explaining what a model cannot read from tool schemas (data model, which tool to reach for first, what not to write by hand). The first sentence appears inline in the chat index; the full guide is sent when a tool from that extension loads and returned by `list_extensions`, `find_tools`, `describe_tools`, and `find_extension_tools`.
+- `keywords` / `examples`: optional string arrays (extension-level and per-tool) indexed at high weight for natural-language discovery.
+- Per-tool `destructive: true` or `confirm: "always"` to require explicit single-action confirmation regardless of tool name.
+- Metadata-only entries for native `extensionAPI.ai` extensions (`nativeExtension: "<extensionId>"`, `tools: []`) to attach a `guide`, `description`, `keywords`, and `examples` to an extension that registers tools via `extensionAPI.ai.addTool`.
 
 ```js
 window.RoamExtensionTools["my-ext"] = {
   name: "My Extension",
+  description: "Interactive tables inside Roam.",
+  keywords: ["table", "spreadsheet", "column"],
   guide: "Tables live in blocks tagged {{table}}. Call my_list first. Never edit the block text by hand.",
   tools: [/* ... */],
 };

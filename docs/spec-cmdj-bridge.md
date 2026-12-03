@@ -178,3 +178,17 @@ Round 2, 8 turns on 0.4.1 (run by the host), all as expected, zero bridge errors
 | Long background, request at the end | Right tools loaded, no search |
 
 Not the hub's, left for their own repos: Plexus Diagram's `read_board` throws on the board `KT_KHnsXe`; Oblique Strategies does not mark its tool read-only, so it asks every time; Roam Grid's `rg_list_grids` returns tables that no longer exist, and its reading tools say "grid" where people say "table".
+
+## 0.5.0 parity & natural-language upgrade (2026-12-03)
+
+Built to bring built-in chat to parity with Local MCP for discovering, understanding, and calling extension tools from everyday phrasing:
+
+| Area | Change |
+|---|---|
+| Guidelines heading | Adapts to `chat-bridge-enabled` (`GUIDELINES_HEADING_WITH_CHAT_BRIDGE` when on) and reconciles on toggle so `roam/agent guidelines` no longer contradicts the `toolhub` section. |
+| Extension understanding | Switched-off writing tools and write-only extensions remain visible as metadata in the prompt index, `find_extension_tools`, and preload turn hints, naming the exact Tool Hub setting to flip. Capability-based summaries replace 2-sentence fallbacks, and word-boundary truncation avoids mid-word cuts. First sentence of each guide stays static in the index; full guides and per-turn hints append at the end within a strict 4,800-char budget. |
+| Mid-turn execution | Added non-deferred `run_extension_tool` dispatcher for tools newly registered or switched on mid-turn (`not_loaded` rows carry `callable_via: "run_extension_tool"` and `params`/schema). Both direct writes and `run_extension_tool` enforce bound, single-use 30 s confirmation tokens keyed on `(conversation, tool id, canonical normalized args)` plus `confirm: "always"` gating. |
+| Discovery parity | `find_extension_tools` adds `load: false` (read-only directory/browse), `include_guide`, `offset`, `params` summaries, `disabled` diagnostics, and argument coercion. |
+| Execution parity | Shared `coerceArgsToSchema`, `validateAgainstSchema` (for both registry and native tools in chat), `expectedParams` validation hints, surface-aware error text (`chat` vs `mcp`), and `{ source: "roam-chat", conversationId, abortSignal }` context forwarding. Provider schemas stay <= 4,000 chars while full `validationParameters` are preserved for validation and enum indexing. |
+| Natural matcher | Conservative English stemmer (replacing the over-broad prefix rule), inverted index with catalog-size-independent normalized IDF, Unicode + catalog-derived 2-letter tokens (`HQ`, `T3`), schema `enum`/`const` + guide/keyword/example indexing, `nativeMeta` guide-only entries, read-intent vs write-intent ranking, destructive preload guard (with bulk-only intent handling), follow-up continuity via `activeExtensions`, idle loaded-tool pruning, and a 50-entry diagnostic trace buffer (`state.trace`). |
+| Evaluation | `test/chat-matcher-corpus.test.js` runs 103 realistic prompts across all 13 real Roam extensions, everyday traps, multi-turn follow-ups, and writes-off scenarios (100/103 passing). |

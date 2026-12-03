@@ -5,6 +5,7 @@ import { GUIDELINES_PAGE_TITLE, SETTING_IDS } from "../src/constants.js";
 import {
   buildGuidelinesIndexModel,
   GUIDELINES_HEADING,
+  GUIDELINES_HEADING_WITH_CHAT_BRIDGE,
   removeGuidelinesIndex,
   sanitizeRoamMarkup,
   syncGuidelinesIndex,
@@ -372,4 +373,59 @@ test("finds and removes an owned guidelines block even when indented under anoth
   assert.equal(removed.status, "removed");
   assert.equal(removed.deleted, true);
   assert.deepEqual(deleted, ["indented-owned"]);
+});
+
+test("buildGuidelinesIndexModel picks the heading from chatBridgeEnabled", () => {
+  const ext = { key: "a", name: "A", toolCount: 1, readCount: 1, writeCount: 0, summary: "S." };
+  assert.equal(buildGuidelinesIndexModel({ extensions: [ext] }).heading, GUIDELINES_HEADING);
+  assert.equal(buildGuidelinesIndexModel({ extensions: [ext], chatBridgeEnabled: false }).heading, GUIDELINES_HEADING);
+  assert.equal(
+    buildGuidelinesIndexModel({ extensions: [ext], chatBridgeEnabled: true }).heading,
+    GUIDELINES_HEADING_WITH_CHAT_BRIDGE,
+  );
+  assert.equal(buildGuidelinesIndexModel({ chatBridgeEnabled: true }).heading, GUIDELINES_HEADING_WITH_CHAT_BRIDGE);
+  assert.match(GUIDELINES_HEADING_WITH_CHAT_BRIDGE, /find_extension_tools/);
+  assert.doesNotMatch(GUIDELINES_HEADING_WITH_CHAT_BRIDGE, /ignore this section/);
+  assert.equal(sanitizeRoamMarkup(GUIDELINES_HEADING_WITH_CHAT_BRIDGE), GUIDELINES_HEADING_WITH_CHAT_BRIDGE);
+});
+
+test("syncGuidelinesIndex follows the chat bridge setting and rewrites only the heading on toggle", async () => {
+  const api = makeFakeExtensionAPI({ [SETTING_IDS.guidelinesEnabled]: true });
+  const graph = makeFakeRoamGraph();
+  const registry = {
+    "roam-grid": {
+      name: "Roam Grid",
+      tools: [{ name: "rg_list", readOnly: true, description: "List grids.", execute: () => ({}) }],
+    },
+  };
+  const sync = (extra = {}) => syncGuidelinesIndex({
+    extensionAPI: api,
+    roamAlphaAPI: graph.roamAlphaAPI,
+    getRegistry: () => registry,
+    ...extra,
+  });
+
+  const created = await sync();
+  assert.equal(created.status, "created");
+  const page = graph.pages.get(GUIDELINES_PAGE_TITLE);
+  const owned = () => page.children.find((child) => child.uid === created.uid);
+  assert.equal(owned().string, GUIDELINES_HEADING);
+
+  await api.settings.set(SETTING_IDS.chatBridgeEnabled, true);
+  const before = graph.writes.length;
+  const on = await sync();
+  assert.equal(on.status, "updated");
+  assert.equal(on.writes, 1);
+  assert.deepEqual(graph.writes.slice(before), [["block.update", created.uid, GUIDELINES_HEADING_WITH_CHAT_BRIDGE]]);
+  assert.equal(owned().string, GUIDELINES_HEADING_WITH_CHAT_BRIDGE);
+
+  assert.equal((await sync()).status, "unchanged");
+
+  // An explicit argument wins over the stored setting.
+  const forcedOff = await sync({ chatBridgeEnabled: false });
+  assert.equal(forcedOff.status, "updated");
+  assert.equal(owned().string, GUIDELINES_HEADING);
+
+  await api.settings.set(SETTING_IDS.chatBridgeEnabled, false);
+  assert.equal((await sync()).status, "unchanged");
 });

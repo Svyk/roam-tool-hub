@@ -831,9 +831,13 @@ test("a tool entering the catalog after this turn's configure is reported under 
   const namePayload = JSON.parse(byName.result.output[0].text);
   assert.deepEqual(namePayload.loaded, ["bt_search"]);
   assert.deepEqual(namePayload.tools.map((t) => t.name), ["bt_search"]);
-  assert.deepEqual(namePayload.not_loaded, [
-    { name: "rg_get_grid", reason: "Not available in this turn. Ask again in your next message." },
-  ]);
+  assert.equal(namePayload.not_loaded.length, 1);
+  const [unoffered] = namePayload.not_loaded;
+  assert.equal(unoffered.name, "rg_get_grid");
+  assert.equal(unoffered.callable_via, "run_extension_tool");
+  assert.match(unoffered.reason, /run_extension_tool/);
+  assert.equal(unoffered.params, "uid: string");
+  assert.deepEqual(unoffered.parameters, { type: "object", properties: { uid: { type: "string" } } });
   assert.deepEqual(byName.result.control, { addTools: ["bt_search"] });
 
   // Asking by query for a newly added tool also reports it under not_loaded and sets no control.addTools.
@@ -842,7 +846,7 @@ test("a tool entering the catalog after this turn's configure is reported under 
   assert.deepEqual(queryPayload.loaded, []);
   assert.deepEqual(queryPayload.tools, []);
   assert.ok(queryPayload.not_loaded.some((row) => (
-    row.name === "rg_get_grid" && row.reason === "Not available in this turn. Ask again in your next message."
+    row.name === "rg_get_grid" && row.callable_via === "run_extension_tool"
   )));
   assert.equal(byQuery.result.control, undefined);
 
@@ -873,4 +877,484 @@ test("preload filters carried-over loaded tools when access changes to read-only
   await roamTurn(conversation, roamTools, { mode: "edit", content: "Give me an oblique strategy" });
   assert.equal(conversation.config.modelTools.add.some((name) => name.startsWith("rg_")), false);
   assert.ok(conversation.config.modelTools.add.includes("os_random_strategy"));
+});
+
+// ---- v0.5: run_extension_tool, validation, follow-ups, trace ------------------------
+
+function hubHook(agent) {
+  return agent.extensions.find((ext) => ext.name === CHAT_EXTENSION_NAME).hooks[0];
+}
+
+function parsed(result) {
+  return JSON.parse(result.output[0].text);
+}
+
+test("run_extension_tool is installed, offered every turn and never deferred", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation, registry } = await attachAndBoot(ctx);
+  const hub = registry.snapshot().extension(CHAT_EXTENSION_NAME);
+  const run = hub.tools.find((tool) => tool.name === "run_extension_tool");
+  assert.ok(run);
+  assert.equal(run.deferred, undefined);
+  assert.equal(run.executionMode, "sequential");
+  assert.equal(run.replay, "unsafe");
+  assert.ok(conversation.config.tools.includes("run_extension_tool"));
+  const tools = toolNames(await conversation.agent({}));
+  assert.ok(tools.includes("run_extension_tool"));
+  assert.ok(tools.includes("find_extension_tools"));
+});
+
+test("run_extension_tool runs a tool that is not in the tool list, and a newly enabled one mid-turn", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  ctx.settingValues[extensionEnabledSettingId("roam-grid")] = false;
+  const { conversation } = await attachAndBoot(ctx);
+  assert.equal(toolNames(await conversation.agent({})).includes("bt_search"), false);
+
+  const read = await runToolCall(conversation, "run_extension_tool", { name: "bt_search", args: { query: "x" } });
+  assert.equal(read.result.isError, false);
+  assert.deepEqual(parsed(read.result), { ok: true, name: "bt_search", args: { query: "x" } });
+
+  // Switched on after this turn's configure, with no refresh: still runs right away.
+  ctx.settingValues[extensionEnabledSettingId("roam-grid")] = true;
+  const late = await runToolCall(conversation, "run_extension_tool", { name: "rg_get_grid", args: { uid: "g1" } });
+  assert.equal(late.result.isError, false);
+  assert.deepEqual(parsed(late.result).args, { uid: "g1" });
+  assert.deepEqual(ctx.toolRuns, ["better-tasks/bt_search", "roam-grid/rg_get_grid"]);
+
+  // Arguments sent as a JSON string, and a tool registered after the bridge attached.
+  ctx.registry["late-ext"] = {
+    name: "Late",
+    tools: [{ name: "late_read", readOnly: true, description: "Late tool.", parameters: { type: "object", properties: { n: { type: "integer" } } }, execute: async (args) => ({ late: args }) }],
+  };
+  ctx.settingValues[extensionEnabledSettingId("late-ext")] = true;
+  const fresh = await runToolCall(conversation, "run_extension_tool", JSON.stringify({ name: "late_read", args: { n: "3" } }));
+  assert.equal(fresh.result.isError, false, fresh.result.output[0].text);
+  assert.deepEqual(parsed(fresh.result), { late: { n: 3 } });
+
+  const missing = await runToolCall(conversation, "run_extension_tool", { name: "nope_tool" });
+  assert.equal(missing.result.isError, true);
+  assert.equal(parsed(missing.result).code, "tool-not-found");
+  const bad = await runToolCall(conversation, "run_extension_tool", { args: {} });
+  assert.equal(parsed(bad.result).code, "validation-failed");
+});
+
+test("run_extension_tool goes through the same confirmation as a direct writing tool", async () => {
+  const decisions = ["deny", "once", "chat", "once"];
+  const ctx = setup({
+    bridgeOptions: {
+      isAutoLoadEnabled: () => false,
+      confirmWrite: async (request) => {
+        ctx.confirmations.push(request);
+        return decisions.shift();
+      },
+    },
+  });
+  const { conversation } = await attachAndBoot(ctx);
+
+  const denied = await runToolCall(conversation, "run_extension_tool", { name: "rg_sort", args: { uid: "u1", col: "0" } });
+  assert.deepEqual(denied, { blocked: "The user rejected this change." });
+  assert.equal(ctx.toolRuns.length, 0);
+  const [request] = ctx.confirmations;
+  assert.equal(request.toolName, "rg_sort");
+  assert.equal(request.toolId, "roam-grid/rg_sort");
+  assert.equal(request.extensionName, "Roam Grid");
+  assert.deepEqual(request.args, { uid: "u1", col: "0" });
+  assert.equal(request.allowChat, true);
+
+  const once = await runToolCall(conversation, "run_extension_tool", { name: "rg_sort", args: { uid: "u2" } });
+  assert.equal(once.result.isError, false);
+  assert.deepEqual(ctx.toolRuns, ["roam-grid/rg_sort"]);
+
+  await runToolCall(conversation, "run_extension_tool", { name: "rg_set_cell", args: { uid: "u3" } });
+  assert.equal(ctx.confirmations.length, 3);
+  // Approved for this chat: a later Roam Grid write runs without a dialog.
+  const remembered = await runToolCall(conversation, "run_extension_tool", { name: "rg_fill", args: { uid: "u3" } });
+  assert.equal(remembered.result.isError, false);
+  assert.equal(ctx.confirmations.length, 3);
+
+  // Destructive tools still ask every time, without the chat option.
+  const destructive = await runToolCall(conversation, "run_extension_tool", { name: "rg_delete_rows", args: { uid: "u3" } });
+  assert.equal(destructive.blocked, undefined);
+  assert.equal(ctx.confirmations.length, 4);
+  assert.equal(ctx.confirmations[3].allowChat, false);
+  assert.equal(ctx.confirmations[3].toolName, "rg_delete_rows");
+
+  // Skipping the hook does not skip the confirmation.
+  const agent = await conversation.agent({});
+  const run = agent.callable.find((tool) => tool.name === "run_extension_tool");
+  const sneaky = await run.execute({ name: "bt_create", args: { text: "x" } }, { conversationId: conversation.id }, {});
+  assert.equal(sneaky.isError, true);
+  assert.equal(parsed(sneaky).code, "not-confirmed");
+  assert.equal(ctx.toolRuns.includes("better-tasks/bt_create"), false);
+});
+
+test("run_extension_tool refuses writes in a read-only chat and names the setting for switched-off writes", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  ctx.settingValues[extensionWriteSettingId("better-tasks")] = false;
+  const { conversation, roamTools } = await attachAndBoot(ctx);
+
+  const off = await runToolCall(conversation, "run_extension_tool", { name: "bt_create", args: { text: "x" } });
+  assert.match(off.blocked, /Better Tasks — allow writing tools/);
+  assert.match(off.blocked, /Roam Settings → Tool Hub/);
+  const agent = await conversation.agent({});
+  const direct = await agent.callable.find((tool) => tool.name === "run_extension_tool")
+    .execute({ name: "bt_create" }, { conversationId: conversation.id }, {});
+  assert.equal(parsed(direct).code, "write-disabled");
+  assert.equal(ctx.confirmations.length, 0);
+
+  await roamTurn(conversation, roamTools, { mode: "read" });
+  const readOnly = await runToolCall(conversation, "run_extension_tool", { name: "rg_sort", args: { uid: "u" } });
+  assert.match(readOnly.blocked, /read-only/);
+  const reading = await runToolCall(conversation, "run_extension_tool", { name: "rg_get_grid", args: { uid: "u" } });
+  assert.equal(reading.result.isError, false);
+  assert.equal(ctx.confirmations.length, 0);
+});
+
+test("native tools: arguments are coerced and validated before Roam is called", async () => {
+  const nativeCalls = [];
+  const ctx = setup({
+    bridgeOptions: {
+      getNativeTools: async () => [{
+        tool: "https://x.github.io/plexus-diagram//list_cards",
+        extension: "https://x.github.io/plexus-diagram/",
+        description: "List cards.",
+        scope: "read",
+        inputSchema: { type: "object", properties: { limit: { type: "integer" }, board: { type: "string" } }, required: ["board"] },
+      }],
+      callNativeTool: async (id, args) => {
+        nativeCalls.push(args);
+        return { result: { ok: true } };
+      },
+    },
+  });
+  const { conversation } = await attachAndBoot(ctx);
+
+  const coerced = await runToolCall(conversation, "list_cards", { board: "b1", limit: "5" });
+  assert.equal(coerced.result.isError, false);
+  assert.deepEqual(nativeCalls, [{ board: "b1", limit: 5 }]);
+
+  const asString = await runToolCall(conversation, "list_cards", "{\"board\": \"b2\"}");
+  assert.equal(asString.result.isError, false);
+  assert.deepEqual(nativeCalls[1], { board: "b2" });
+
+  const missing = await runToolCall(conversation, "list_cards", { limit: 2 });
+  assert.equal(missing.result.isError, true);
+  const body = parsed(missing.result);
+  assert.equal(body.code, "validation-failed");
+  assert.equal(body.expectedParams, "board*: string, limit: integer");
+  assert.equal(nativeCalls.length, 2);
+
+  for (const bad of ["bad", [1, 2], 7]) {
+    const rejected = await runToolCall(conversation, "list_cards", bad);
+    assert.equal(parsed(rejected.result).code, "validation-failed", JSON.stringify(bad));
+  }
+  assert.equal(nativeCalls.length, 2);
+});
+
+test("registry tools get the chat context and abort signal; non-object args are rejected, not replaced", async () => {
+  const contexts = [];
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const original = ctx.options.runRegistryTool;
+  const bridge = createChatBridge({
+    ...ctx.options,
+    runRegistryTool: (id, args, context) => {
+      contexts.push(context);
+      return original(id, args, context);
+    },
+  });
+  ctx.bridge = bridge;
+  const { conversation } = await attachAndBoot(ctx);
+  const controller = new AbortController();
+  const ok = await runToolCall(conversation, "rg_get_grid", { uid: "a" }, { signal: controller.signal });
+  assert.equal(ok.result.isError, false);
+  assert.equal(contexts[0].source, "roam-chat");
+  assert.equal(contexts[0].conversationId, conversation.id);
+  assert.equal(contexts[0].abortSignal, controller.signal);
+
+  const bad = await runToolCall(conversation, "rg_get_grid", "bad");
+  assert.equal(parsed(bad.result).code, "validation-failed");
+  assert.equal(parsed(bad.result).expectedParams, "uid: string");
+  const array = await runToolCall(conversation, "rg_get_grid", [1, 2]);
+  assert.equal(parsed(array.result).code, "validation-failed");
+  assert.equal(contexts.length, 1);
+  const none = await runToolCall(conversation, "rg_list_grids", undefined);
+  assert.equal(none.result.isError, false);
+  assert.deepEqual(parsed(none.result).args, {});
+  bridge.detach();
+});
+
+test("a short follow-up keeps using the extension that just ran", async () => {
+  const ctx = setup();
+  const { conversation, roamTools } = await attachAndBoot(ctx, { content: SORT_REQUEST });
+  await runToolCall(conversation, "rg_sort", { uid: "u1" });
+  const conv = ctx.win[CHAT_BRIDGE_STATE_KEY].conversations.get(conversation.id);
+  assert.deepEqual(conv.activeExtensions, ["roam-grid"]);
+  assert.equal(conv.lastUsedTurn.get("rg_sort"), 1);
+
+  await roamTurn(conversation, roamTools, { content: "make it wider" });
+  assert.ok(conversation.config.modelTools.add.includes("rg_resize_table"), conversation.config.modelTools.add.join());
+  const trace = ctx.bridge.trace();
+  const lastPreload = trace.filter((row) => row.kind === "preload").at(-1);
+  assert.equal(lastPreload.mode, "follow-up");
+  assert.ok(lastPreload.picks.includes("rg_resize_table"));
+});
+
+test("loaded tools nobody used for several turns are pruned once a chat has many", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation, roamTools } = await attachAndBoot(ctx);
+  const many = ["rg_get_grid", "rg_list_grids", "rg_get_cell", "rg_export_grid", "bt_search", "bt_get_projects", "bt_get_context",
+    "bt_get_attributes", "bt_get_analytics", "bt_get_task_by_uid", "bt_export", "px_list_regions", "px_get_region", "compass_get_neighborhood"];
+  await runToolCall(conversation, "find_extension_tools", { names: many });
+  const conv = ctx.win[CHAT_BRIDGE_STATE_KEY].conversations.get(conversation.id);
+  assert.equal(conv.loaded.size, 14);
+  for (let i = 0; i < 4; i += 1) {
+    await roamTurn(conversation, roamTools);
+    await runToolCall(conversation, "rg_get_grid", { uid: "keep" });
+  }
+  assert.equal(conv.loaded.size, 14);
+  await roamTurn(conversation, roamTools);
+  assert.ok(conv.loaded.size <= 12, String(conv.loaded.size));
+  assert.ok(conv.loaded.has("rg_get_grid"));
+});
+
+test("a request for a switched-off writing tool puts the setting name in the prompt for that turn only", async () => {
+  const ctx = setup();
+  ctx.settingValues[extensionWriteSettingId("roam-grid")] = false;
+  const { conversation, roamTools } = await attachAndBoot(ctx, { content: SORT_REQUEST });
+  const agent = await conversation.agent({});
+  assert.equal(toolNames(agent).includes("rg_sort"), false);
+  const section = agent.sections.find((row) => row.section.key === "toolhub").section.render({ conversationId: conversation.id });
+  assert.match(section, /For this message: This request matches Roam Grid writing tools \(rg_sort/);
+  assert.match(section, /"Roam Grid — allow writing tools" in Roam Settings → Tool Hub/);
+
+  await roamTurn(conversation, roamTools, { content: "Give me an oblique strategy" });
+  const next = (await conversation.agent({})).sections.find((row) => row.section.key === "toolhub").section.render({ conversationId: conversation.id });
+  assert.doesNotMatch(next, /For this message/);
+  const preload = ctx.bridge.trace().filter((row) => row.kind === "preload");
+  assert.equal(preload[0].mode, "disabled");
+  assert.equal(preload[0].disabled.extension, "Roam Grid");
+});
+
+test("Roam's own modelTools.add entries are kept when loaded tools are merged in", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation, roamTools } = await attachAndBoot(ctx);
+  await runToolCall(conversation, "find_extension_tools", { names: ["rg_get_grid"] });
+  await conversation.configure({ tools: roamTools, modelTools: { add: [{ name: "get_page" }] } }, {});
+  assert.deepEqual(conversation.config.modelTools.add, ["get_page", "rg_get_grid"]);
+});
+
+test("the bridge keeps a bounded trace of preloads, finds, calls and blocks", async () => {
+  const ctx = setup({
+    bridgeOptions: {
+      confirmWrite: async () => "deny",
+    },
+  });
+  const { conversation } = await attachAndBoot(ctx, { content: SORT_REQUEST });
+  await runToolCall(conversation, "find_extension_tools", { query: "oblique strategy" });
+  await runToolCall(conversation, "rg_get_grid", { uid: "t" });
+  await runToolCall(conversation, "rg_sort", { uid: "t" });
+  const kinds = ctx.bridge.trace().map((row) => row.kind);
+  assert.deepEqual(kinds, ["preload", "find", "call", "block"]);
+  const trace = ctx.bridge.trace();
+  assert.ok(trace[0].picks.includes("rg_sort"));
+  assert.ok(Array.isArray(trace[0].top) && trace[0].top.length > 0);
+  assert.equal(trace[2].name, "rg_get_grid");
+  assert.equal(trace[2].ok, true);
+  assert.equal(trace[3].reason, "rejected");
+  ctx.bridge.trace().push("mutating the copy");
+  assert.equal(ctx.bridge.trace().length, 4);
+  assert.equal(ctx.win[CHAT_BRIDGE_STATE_KEY].trace.length, 4);
+  for (let i = 0; i < 60; i += 1) await runToolCall(conversation, "rg_get_grid", { uid: String(i) });
+  assert.equal(ctx.bridge.trace().length, 50);
+});
+
+// ---- Stage 4: confirmation tokens and approval scope ----------------------------------
+
+function hubTool(agent, name) {
+  return agent.callable.find((tool) => tool.name === name);
+}
+
+test("an approval runs once, only in its conversation, only with the approved arguments (direct and run_extension_tool)", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation, harness, roamTools } = await attachAndBoot(ctx);
+  const other = await harness.createConversation({}, {});
+  await roamTurn(other, roamTools, { mode: "edit" });
+  const agent = await conversation.agent({});
+  const hook = hubHook(agent);
+  const sort = hubTool(agent, "rg_sort");
+  const run = hubTool(agent, "run_extension_tool");
+  const here = { conversationId: conversation.id };
+  const there = { conversationId: other.id };
+
+  // Direct tool: approved in one conversation, replayed in another or with other args.
+  assert.equal(await hook.handlers.beforeTool({ name: "rg_sort", arguments: { uid: "a" } }, here, {}), undefined);
+  assert.equal(parsed(await sort.execute({ uid: "a" }, there, {})).code, "not-confirmed");
+  assert.equal(parsed(await sort.execute({ uid: "b" }, here, {})).code, "not-confirmed");
+  assert.equal((await sort.execute({ uid: "a" }, here, {})).isError, false);
+  // Single use: the same call again is refused.
+  assert.equal(parsed(await sort.execute({ uid: "a" }, here, {})).code, "not-confirmed");
+  assert.deepEqual(ctx.toolRuns, ["roam-grid/rg_sort"]);
+
+  // run_extension_tool: same rules.
+  const request = { name: "rg_sort", args: { uid: "c" } };
+  assert.equal(await hook.handlers.beforeTool({ name: "run_extension_tool", arguments: request }, here, {}), undefined);
+  assert.equal(parsed(await run.execute(request, there, {})).code, "not-confirmed");
+  assert.equal(parsed(await run.execute({ name: "rg_sort", args: { uid: "d" } }, here, {})).code, "not-confirmed");
+  // An approval for the dispatcher also covers the direct call with the same arguments, once.
+  assert.equal((await run.execute({ name: "rg_sort", args: { uid: "c" } }, here, {})).isError, false);
+  assert.equal(parsed(await run.execute(request, here, {})).code, "not-confirmed");
+
+  // Two approvals of identical calls allow exactly two runs; key order does not matter.
+  for (let i = 0; i < 2; i += 1) {
+    await hook.handlers.beforeTool({ name: "rg_set_cell", arguments: { uid: "e", row: "1", col: "2" } }, here, {});
+  }
+  const cell = hubTool(agent, "rg_set_cell");
+  assert.equal((await cell.execute({ col: "2", uid: "e", row: "1" }, here, {})).isError, false);
+  assert.equal((await cell.execute({ row: "1", col: "2", uid: "e" }, here, {})).isError, false);
+  assert.equal(parsed(await cell.execute({ uid: "e", row: "1", col: "2" }, here, {})).code, "not-confirmed");
+});
+
+test("an approval expires after 30 seconds", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation } = await attachAndBoot(ctx);
+  const agent = await conversation.agent({});
+  const here = { conversationId: conversation.id };
+  const realNow = Date.now;
+  try {
+    let now = realNow();
+    Date.now = () => now;
+    await hubHook(agent).handlers.beforeTool({ name: "rg_sort", arguments: { uid: "late" } }, here, {});
+    now += 31_000;
+    assert.equal(parsed(await hubTool(agent, "rg_sort").execute({ uid: "late" }, here, {})).code, "not-confirmed");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("the confirm dialog shows the arguments that will run, also when they arrive as a JSON string", async () => {
+  const registry = buildRegistryFromFixture(undefined, {
+    extra: {
+      "typed-ext": {
+        name: "Typed",
+        tools: [{
+          name: "typed_write",
+          description: "Writes with typed args.",
+          parameters: { type: "object", properties: { count: { type: "integer" }, tags: { type: "array", items: { type: "string" } } } },
+          execute: async (args) => ({ got: args }),
+        }],
+      },
+    },
+  });
+  const ctx = setup({ registry, bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation } = await attachAndBoot(ctx);
+
+  const direct = await runToolCall(conversation, "typed_write", "{\"count\": \"3\", \"tags\": \"[\\\"a\\\"]\"}");
+  assert.equal(direct.result.isError, false, direct.result.output[0].text);
+  assert.deepEqual(ctx.confirmations[0].args, { count: 3, tags: ["a"] });
+  assert.deepEqual(parsed(direct.result), { got: { count: 3, tags: ["a"] } });
+
+  const viaRun = await runToolCall(conversation, "run_extension_tool", JSON.stringify({ name: "typed_write", args: "{\"count\": \"4\"}" }));
+  assert.equal(viaRun.result.isError, false, viaRun.result.output[0].text);
+  assert.deepEqual(ctx.confirmations[1].args, { count: 4 });
+  assert.deepEqual(parsed(viaRun.result), { got: { count: 4 } });
+});
+
+test("confirm: always asks even for a read-only tool, never offers Allow in this chat, and needs a token", async () => {
+  const registry = buildRegistryFromFixture(undefined, {
+    extra: {
+      "secret-ext": {
+        name: "Secret",
+        tools: [{
+          name: "secret_read",
+          readOnly: true,
+          confirm: "always",
+          description: "Reads something sensitive.",
+          parameters: { type: "object", properties: { key: { type: "string" } } },
+          execute: async (args) => ({ secret: args.key }),
+        }],
+      },
+    },
+  });
+  const ctx = setup({ registry, bridgeOptions: { isAutoLoadEnabled: () => false, isChatAutoApproved: () => true } });
+  const { conversation, roamTools } = await attachAndBoot(ctx);
+  const first = await runToolCall(conversation, "secret_read", { key: "k" });
+  assert.equal(first.result.isError, false);
+  assert.equal(ctx.confirmations.length, 1);
+  assert.equal(ctx.confirmations[0].allowChat, false);
+  const agent = await conversation.agent({});
+  const skipped = await hubTool(agent, "secret_read").execute({ key: "k" }, { conversationId: conversation.id }, {});
+  assert.equal(parsed(skipped).code, "not-confirmed");
+
+  // Still readable (and still asked) in a read-only chat.
+  await roamTurn(conversation, roamTools, { mode: "read" });
+  const reading = await runToolCall(conversation, "secret_read", { key: "r" });
+  assert.equal(reading.result.isError, false);
+  assert.equal(ctx.confirmations.length, 2);
+});
+
+test("Allow in this chat is taken back on detach and when the extension's write switch changes", async () => {
+  const decisions = ["chat", "chat", "once"];
+  const ctx = setup({
+    bridgeOptions: {
+      isAutoLoadEnabled: () => false,
+      confirmWrite: async (request) => {
+        ctx.confirmations.push(request);
+        return decisions.shift();
+      },
+    },
+  });
+  const { conversation, roamTools } = await attachAndBoot(ctx);
+  await runToolCall(conversation, "rg_sort", { uid: "1" });
+  await runToolCall(conversation, "bt_create", { text: "x" });
+  const conv = ctx.win[CHAT_BRIDGE_STATE_KEY].conversations.get(conversation.id);
+  assert.deepEqual([...conv.approved].sort(), ["better-tasks", "roam-grid"]);
+
+  // Roam Grid writes switched off and on again: its approval is gone, Better Tasks keeps its.
+  ctx.settingValues[extensionWriteSettingId("roam-grid")] = false;
+  await ctx.bridge.refresh();
+  assert.deepEqual([...conv.approved], ["better-tasks"]);
+  ctx.settingValues[extensionWriteSettingId("roam-grid")] = true;
+  await ctx.bridge.refresh();
+  await roamTurn(conversation, roamTools, { mode: "edit" });
+  await runToolCall(conversation, "rg_sort", { uid: "2" });
+  assert.equal(ctx.confirmations.length, 3);
+
+  assert.ok(ctx.bridge.trace().length > 0);
+  ctx.bridge.detach();
+  assert.equal(conv.approved.size, 0);
+  assert.deepEqual(ctx.bridge.trace(), []);
+  assert.deepEqual(ctx.win[CHAT_BRIDGE_STATE_KEY].trace, []);
+});
+
+test("detach drops approvals that were given but not yet used", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation } = await attachAndBoot(ctx);
+  const agent = await conversation.agent({});
+  const here = { conversationId: conversation.id };
+  await hubHook(agent).handlers.beforeTool({ name: "rg_sort", arguments: { uid: "z" } }, here, {});
+  ctx.bridge.detach();
+  ctx.bridge.attach();
+  await waitFor(() => ["ready", "attached", "failed"].includes(ctx.bridge.status().phase), "re-attached");
+  assert.equal(parsed(await hubTool(agent, "rg_sort").execute({ uid: "z" }, here, {})).code, "not-confirmed");
+});
+
+test("loaded tools are merged when Roam sends modelTools without an add list", async () => {
+  const ctx = setup({ bridgeOptions: { isAutoLoadEnabled: () => false } });
+  const { conversation, roamTools } = await attachAndBoot(ctx);
+  await runToolCall(conversation, "find_extension_tools", { names: ["rg_get_grid"] });
+  await conversation.configure({ tools: roamTools, modelTools: { remove: [{ name: "search" }] } }, {});
+  assert.deepEqual(conversation.config.modelTools.add, ["rg_get_grid"]);
+  assert.deepEqual(conversation.config.modelTools.remove, ["search"]);
+});
+
+test("the trace keeps counts and tokens of a message, not its text", async () => {
+  const ctx = setup();
+  const { conversation } = await attachAndBoot(ctx, { content: SORT_REQUEST });
+  await runToolCall(conversation, "find_extension_tools", { query: "sort the grocery table by price" });
+  const [preload, find] = ctx.bridge.trace();
+  assert.equal(preload.promptChars, SORT_REQUEST.length);
+  assert.ok(preload.tokens.length <= 16);
+  assert.equal(JSON.stringify(preload).includes("grocery table"), false);
+  assert.equal(find.query, undefined);
+  assert.ok(find.queryTokens.length > 0 && find.queryTokens.length <= 16);
 });

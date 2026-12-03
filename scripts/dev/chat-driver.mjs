@@ -268,6 +268,7 @@ const result = await evaluate(`(async () => { ${PAGE_HELPERS}
     toolRows,
     stats: stats(),
     conversations: bridge() ? [...bridge().conversations.entries()].slice(-1).map(([id, c]) => ({ id, access: c.access, loaded: [...c.loaded] })) : [],
+    lastTrace: window.__roamToolHubChatBridge?.trace?.slice(-1)?.[0] ?? null,
     access: q(".rm-agent-chat-access-picker")?.textContent.trim().slice(0, 30) ?? null,
     model: q(".rm-agent-chat-model-row")?.textContent.trim().slice(0, 60) ?? null,
   };

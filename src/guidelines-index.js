@@ -6,6 +6,7 @@ import { defaultRegistryGetter, readRegistrySnapshot } from "./registry.js";
 import {
   getGuidelinesBlockUid,
   isExtensionEnabled,
+  isChatBridgeEnabled,
   isExtensionWriteEnabled,
   isGuidelinesIndexEnabled,
   setGuidelinesBlockUid,
@@ -13,6 +14,9 @@ import {
 
 export const GUIDELINES_HEADING =
   "**Tool Hub** (Local MCP call_extension_tool only — in built-in Cmd-J chat, ignore this section and use normal Roam blocks/tables directly)";
+
+export const GUIDELINES_HEADING_WITH_CHAT_BRIDGE =
+  "**Tool Hub** (Built-in chat: use the extension tools in your toolhub instructions via find_extension_tools; Local MCP: call Tool Hub's list_extensions via call_extension_tool)";
 
 const PAGE_PULL_PATTERN =
   "[:block/uid :node/title {:block/children [:block/uid :block/string :block/order {:block/children [:block/uid :block/string :block/order]}]}]";
@@ -110,10 +114,12 @@ async function withGuidelinesLock(roamAlphaAPI, fn) {
 export function buildGuidelinesIndexModel({
   extensions = [],
   isWriteEnabled = () => false,
+  chatBridgeEnabled = false,
 } = {}) {
+  const heading = chatBridgeEnabled ? GUIDELINES_HEADING_WITH_CHAT_BRIDGE : GUIDELINES_HEADING;
   if (extensions.length === 0) {
     return {
-      heading: GUIDELINES_HEADING,
+      heading,
       children: [
         "No extensions currently enabled in Tool Hub. Call list_extensions to check live tools.",
       ],
@@ -129,7 +135,7 @@ export function buildGuidelinesIndexModel({
       const safeSummary = sanitizeRoamMarkup(ext.summary);
       return `**${safeName}** (\`${safeKey}\`) — ${ext.toolCount} ${plural} (${ext.readCount} read, ${ext.writeCount} write, ${writeState}): ${safeSummary}`;
     });
-    return { heading: GUIDELINES_HEADING, children };
+    return { heading, children };
   }
 
   const groups = new Map();
@@ -157,7 +163,7 @@ export function buildGuidelinesIndexModel({
   children.push(
     `Total: ${extensions.length} enabled extensions (${totalTools} tools). Call list_extensions to browse them.`,
   );
-  return { heading: GUIDELINES_HEADING, children };
+  return { heading, children };
 }
 
 export async function syncGuidelinesIndex({
@@ -166,6 +172,7 @@ export async function syncGuidelinesIndex({
   getRegistry = defaultRegistryGetter,
   forceEnabled,
   allowShrink = true,
+  chatBridgeEnabled,
 } = {}) {
   const enabled = forceEnabled !== undefined ? Boolean(forceEnabled) : isGuidelinesIndexEnabled(extensionAPI);
   if (!enabled) {
@@ -189,6 +196,9 @@ export async function syncGuidelinesIndex({
     const model = buildGuidelinesIndexModel({
       extensions: enabledExts,
       isWriteEnabled: (key) => isExtensionWriteEnabled(extensionAPI, key),
+      chatBridgeEnabled: chatBridgeEnabled === undefined
+        ? isChatBridgeEnabled(extensionAPI)
+        : Boolean(chatBridgeEnabled),
     });
 
     let page = pullGuidelinesPage(roamAlphaAPI);

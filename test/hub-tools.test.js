@@ -376,3 +376,122 @@ test("list_extensions and find_tools carry an extension's guide only when it has
   const sliced = map.find_tools.handler({ limit: 1, extension: "better-tasks" });
   assert.equal("guides" in sliced, false);
 });
+
+test("run_tool coerces string-encoded arguments before validation and reports the coerced paths", async () => {
+  const api = makeFakeExtensionAPI();
+  const { registry, calls } = makeFakeRegistry();
+  const map = toolsByName(createHubTools({ extensionAPI: api, getRegistry: () => registry }));
+  await api.settings.set(extensionWriteSettingId("roam-grid"), true);
+
+  const fromString = await map.run_tool.handler({
+    tool: "roam-grid/rg_set_cell",
+    args: '{"uid":"g1","row":"2","col":3,"value":"7"}',
+  });
+  assert.deepEqual(fromString, {
+    tool: "roam-grid/rg_set_cell",
+    result: { ok: true, uid: "g1", value: "7" },
+    coerced: ["$", "$.row"],
+  });
+  assert.deepEqual(calls.at(-1).args, { uid: "g1", row: 2, col: 3, value: "7" });
+
+  const clean = await map.run_tool.handler({
+    tool: "roam-grid/rg_set_cell",
+    args: { uid: "g1", row: 0, col: 0, value: "x" },
+  });
+  assert.equal("coerced" in clean, false);
+
+  for (const bad of ["not-json", [1, 2], null]) {
+    const before = calls.length;
+    const refused = await map.run_tool.handler({ tool: "roam-grid/rg_set_cell", args: bad });
+    assert.equal(refused.code, "validation-failed");
+    assert.equal(refused.expectedParams, "uid*: string, row*: integer, col*: integer, value*: string");
+    assert.match(refused.error, /args must be a plain object\. Expected parameters: uid\*: string/);
+    assert.equal(calls.length, before);
+  }
+
+  const notNumber = await map.run_tool.handler({
+    tool: "roam-grid/rg_set_cell",
+    args: { uid: "g1", row: "pink", col: 0, value: "x" },
+  });
+  assert.equal(notNumber.code, "validation-failed");
+  assert.deepEqual(notNumber.validationErrors, ["$.row: expected integer, got string"]);
+  assert.equal(notNumber.expectedParams, "uid*: string, row*: integer, col*: integer, value*: string");
+  assert.match(notNumber.error, /got string\. Expected parameters: uid\*: string, row\*: integer/);
+});
+
+test("executeForSurface words errors for chat and keeps MCP wording by default", async () => {
+  const api = makeFakeExtensionAPI();
+  const { registry } = makeFakeRegistry();
+  const map = toolsByName(createHubTools({ extensionAPI: api, getRegistry: () => registry }));
+  const run = (args, opts) => map.run_tool.executeForSurface(args, {}, opts);
+  const cellArgs = { tool: "roam-grid/rg_set_cell", args: { uid: "g1", row: 0, col: 0, value: "x" } };
+
+  const missingChat = await run({ tool: "nope/tool" }, { surface: "chat" });
+  assert.equal(missingChat.code, "tool-not-found");
+  assert.equal(missingChat.error, 'Tool "nope/tool" was not found. Call find_extension_tools to see available tools.');
+  const missingMcp = await run({ tool: "nope/tool" });
+  assert.match(missingMcp.error, /list_extensions or find_tools/);
+
+  const writeChat = await run(cellArgs, { surface: "chat" });
+  assert.equal(writeChat.code, "write-disabled");
+  assert.equal(
+    writeChat.error,
+    'Writing tools are switched off for "Roam Grid". Tell the user to turn on "Roam Grid — allow writing tools" in Roam Settings → Tool Hub.',
+  );
+  const writeMcp = await run(cellArgs, { surface: "mcp" });
+  assert.match(writeMcp.error, /Writing tools are disabled for "Roam Grid" \(roam-grid\)/);
+
+  const readOnlyChat = await run(cellArgs, { surface: "chat", readOnlyOnly: true });
+  assert.equal(readOnlyChat.code, "read-only-required");
+  assert.equal(readOnlyChat.error, "This conversation has read-only access to the graph.");
+  const readOnlyMcp = await run(cellArgs, { readOnlyOnly: true });
+  assert.match(readOnlyMcp.error, /cannot run through run_read_tool/);
+
+  await api.settings.set(extensionEnabledSettingId("roam-grid"), false);
+  const disabledChat = await run(cellArgs, { surface: "chat" });
+  assert.equal(disabledChat.code, "extension-disabled");
+  assert.equal(
+    disabledChat.error,
+    'Extension "Roam Grid" is disabled. Ask the user to enable "Roam Grid — expose tools" in Roam Settings → Tool Hub.',
+  );
+  const disabledMcp = await run(cellArgs);
+  assert.equal(disabledMcp.error, 'Extension "Roam Grid" (roam-grid) is disabled in Tool Hub settings.');
+
+  await api.settings.set(extensionEnabledSettingId("roam-grid"), true);
+  const readOk = await run({ tool: "roam-grid/rg_list_grids" }, { surface: "chat", readOnlyOnly: true });
+  assert.deepEqual(readOk, { tool: "roam-grid/rg_list_grids", result: { grids: [{ uid: "g1", rows: 3, cols: 2 }] } });
+});
+
+test("find_tools matches extension guides, descriptions, keywords and parameter enum values", () => {
+  const api = makeFakeExtensionAPI();
+  const { registry } = makeFakeRegistry();
+  registry["better-tasks"].description = "Manage tasks.";
+  registry["better-tasks"].keywords = ["todo"];
+  registry["better-tasks"].tools[0].keywords = ["portfolio"];
+  registry["roam-grid"].guide = "Spreadsheets inside blocks.";
+  const map = toolsByName(createHubTools({ extensionAPI: api, getRegistry: () => registry }));
+  const ids = (query) => map.find_tools.handler({ query }).tools.map((row) => row.id);
+
+  assert.deepEqual(ids("archived"), ["better-tasks/bt_get_projects"]);
+  assert.deepEqual(ids("portfolio"), ["better-tasks/bt_get_projects"]);
+  assert.equal(ids("todo").length, 4);
+  assert.equal(ids("manage tasks").length, 4);
+  assert.deepEqual(ids("spreadsheets cell"), ["roam-grid/rg_set_cell"]);
+  assert.deepEqual(ids("nothing-matches-this"), []);
+});
+
+test("describe_tools adds a parameter summary and the extension guide", () => {
+  const api = makeFakeExtensionAPI();
+  const { registry } = makeFakeRegistry();
+  registry["roam-grid"].guide = "Grids are tables.";
+  const map = toolsByName(createHubTools({ extensionAPI: api, getRegistry: () => registry }));
+
+  const described = map.describe_tools.handler({ tools: ["roam-grid/rg_set_cell", "better-tasks/bt_get_projects"] });
+  assert.equal(described.tools[0].paramsSummary, "uid*: string, row*: integer, col*: integer, value*: string");
+  assert.equal(described.tools[1].paramsSummary, "status: enum[active|completed|archived]");
+  assert.deepEqual(described.guides, { "roam-grid": "Grids are tables." });
+
+  const noGuide = map.describe_tools.handler({ tools: ["better-tasks/bt_boom"] });
+  assert.equal(noGuide.tools[0].paramsSummary, "(no parameters)");
+  assert.equal("guides" in noGuide, false);
+});

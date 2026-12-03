@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import extension from "../src/extension.js";
+import { GUIDELINES_HEADING, GUIDELINES_HEADING_WITH_CHAT_BRIDGE } from "../src/guidelines-index.js";
 import { HUB_TOOL_NAMES } from "../src/hub-tools.js";
 
 function fakeExtensionApi() {
@@ -22,6 +23,7 @@ function fakeExtensionApi() {
       panel: {
         create: async (config) => {
           calls.push(["panel:create", config.tabTitle, config.settings.map((s) => s.id)]);
+          calls.lastPanel = config;
           return null;
         },
       },
@@ -144,6 +146,92 @@ test("onload handles a rejecting getGraphGuidelines in the settings panel while 
   try {
     const cleanup = await extension.onload({ extensionAPI: api, extension: { version: "0.4.1-test" } });
     assert.equal(api.registeredTools.size, 5);
+    await cleanup();
+  } finally {
+    if (priorWindow === undefined) delete globalThis.window;
+    else globalThis.window = priorWindow;
+  }
+});
+
+function fakeGuidelinesGraph() {
+  const pages = new Map();
+  const blocks = new Map();
+  const serialize = (node) => ({
+    ":block/uid": node.uid,
+    ":block/string": node.string,
+    ...(node.children.length ? { ":block/children": node.children.map((child, order) => ({ ...serialize(child), ":block/order": order })) } : {}),
+  });
+  return {
+    pages,
+    roamAlphaAPI: {
+      graph: { name: "test" },
+      util: { generateUID: (() => { let n = 0; return () => `gl-${(n += 1)}`; })() },
+      data: {
+        pull: (_pattern, entity) => {
+          if (entity?.[0] !== ":node/title") return null;
+          const page = pages.get(entity[1]);
+          return page ? { ":block/uid": page.uid, ":node/title": page.title, ...serialize(page) } : null;
+        },
+        page: {
+          create: async ({ page }) => {
+            const node = { uid: page.uid, title: page.title, string: "", children: [] };
+            pages.set(page.title, node);
+            blocks.set(page.uid, node);
+          },
+        },
+        block: {
+          create: async ({ location, block }) => {
+            const parent = blocks.get(location["parent-uid"]);
+            const node = { uid: block.uid, string: block.string, parentUid: parent.uid, children: [] };
+            if (location.order === "last" || location.order >= parent.children.length) parent.children.push(node);
+            else parent.children.splice(location.order, 0, node);
+            blocks.set(block.uid, node);
+          },
+          update: async ({ block }) => {
+            blocks.get(block.uid).string = block.string;
+          },
+          delete: async ({ block }) => {
+            const node = blocks.get(block.uid);
+            if (!node) return { deleted: false };
+            const parent = blocks.get(node.parentUid);
+            parent.children = parent.children.filter((child) => child.uid !== block.uid);
+            blocks.delete(block.uid);
+            return { deleted: true };
+          },
+        },
+      },
+    },
+  };
+}
+
+test("switching the chat bridge updates the guidelines heading right away", async () => {
+  const api = fakeExtensionApi();
+  await api.settings.set("guidelines-index-enabled", true);
+  const graph = fakeGuidelinesGraph();
+  const priorWindow = globalThis.window;
+  globalThis.window = {
+    roamAlphaAPI: graph.roamAlphaAPI,
+    RoamExtensionTools: {
+      "roam-grid": {
+        name: "Roam Grid",
+        tools: [{ name: "rg_list_grids", readOnly: true, description: "List grids.", execute: async () => ({}) }],
+      },
+    },
+  };
+  const heading = () => graph.pages.get("roam/agent guidelines")?.children?.[0]?.string;
+  const settle = async (want) => {
+    for (let i = 0; i < 200 && heading() !== want; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(heading(), want);
+  };
+  try {
+    const cleanup = await extension.onload({ extensionAPI: api, extension: { version: "0.5.0-test" } });
+    await settle(GUIDELINES_HEADING);
+    const toggle = api.calls.lastPanel.settings.find((setting) => setting.id === "chat-bridge-enabled");
+    toggle.action.onChange({ target: { checked: true } });
+    await settle(GUIDELINES_HEADING_WITH_CHAT_BRIDGE);
+    assert.equal(api.settings.get("chat-bridge-enabled"), true);
+    api.calls.lastPanel.settings.find((setting) => setting.id === "chat-bridge-enabled").action.onChange({ target: { checked: false } });
+    await settle(GUIDELINES_HEADING);
     await cleanup();
   } finally {
     if (priorWindow === undefined) delete globalThis.window;

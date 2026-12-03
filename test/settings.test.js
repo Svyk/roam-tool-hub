@@ -185,3 +185,35 @@ test("createSettingsPanel orders the chat rows, hides the write-free switch, and
   assert.ok(order.indexOf("chat-auto-load") < order.indexOf(extensionEnabledSettingId("readers")));
   assert.ok(order.indexOf(extensionChatAutoSettingId("roam-grid")) < order.indexOf(extensionEnabledSettingId(nativeKey)));
 });
+
+test("per-extension switch descriptions name both AI surfaces and keep the setting ids", () => {
+  const panel = createSettingsPanel({
+    extensions: [
+      { key: "roam-grid", name: "Roam Grid", toolCount: 3, readCount: 1, writeCount: 2 },
+      { key: "readers", name: "Readers", toolCount: 1, readCount: 1, writeCount: 0 },
+    ],
+  });
+  const byId = new Map(panel.settings.map((row) => [row.id, row]));
+
+  const expose = byId.get("ext:roam-grid:enabled");
+  assert.equal(expose.name, "Roam Grid — expose tools");
+  assert.equal(
+    expose.description,
+    "Let AI surfaces (Local MCP and the built-in chat bridge) discover and run tools from roam-grid (3 tools (1 read, 2 write)). Turning this off hides both its reading and writing tools.",
+  );
+  assert.doesNotMatch(expose.description, /read-only tools from/);
+
+  const write = byId.get("ext:roam-grid:write");
+  assert.equal(write.name, "Roam Grid — allow writing tools");
+  assert.equal(
+    write.description,
+    "Allow Local MCP (run_tool) and the built-in chat bridge to invoke 2 non-read-only tools from roam-grid. Default off.",
+  );
+  assert.equal(byId.has("ext:roam-grid:chat-auto"), true);
+
+  const readersWrite = byId.get("ext:readers:write");
+  assert.equal(
+    readersWrite.description,
+    "Allow Local MCP (run_tool) and the built-in chat bridge to invoke non-read-only tools from readers if any are added later. Default off.",
+  );
+});

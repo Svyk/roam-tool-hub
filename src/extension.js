@@ -157,6 +157,8 @@ export async function onload({ extensionAPI, extension } = {}) {
       await extensionAPI.settings.set(SETTING_IDS.chatBridgeEnabled, checked);
       if (checked) bridge.attach();
       else bridge.detach();
+      // The guidelines heading tells Roam's chat whether the bridge is on.
+      if (isGuidelinesIndexEnabled(extensionAPI)) await scheduleGuidelinesReconcile({ allowShrink: true });
       await refreshSettingsPanel();
     };
 
@@ -233,7 +235,7 @@ export async function onload({ extensionAPI, extension } = {}) {
       getRegistrySnapshot: () => readRegistrySnapshot(defaultRegistryGetter),
       getNativeTools,
       callNativeTool: (id, args) => roamAi().callExtensionTool({ tool: id, args }),
-      runRegistryTool: (id, args) => runTool.handler({ tool: id, args }, {}),
+      runRegistryTool: (id, args, context) => runTool.executeForSurface({ tool: id, args }, context ?? {}, { surface: "chat" }),
       confirmWrite: (request) => confirm.confirm(request),
       isAutoLoadEnabled: () => isChatAutoLoadEnabled(extensionAPI),
       isChatAutoApproved: (extKey) => isChatAutoApproved(extensionAPI, extKey),

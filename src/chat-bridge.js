@@ -5,16 +5,23 @@ import {
   FIND_TOOL_PARAMETERS,
   MAX_CHAT_DESCRIPTION_CHARS,
   MAX_PRELOAD,
+  RUN_TOOL_DESCRIPTION,
+  RUN_TOOL_NAME,
+  RUN_TOOL_PARAMETERS,
   buildChatCatalog,
   deriveChatAccess,
   emptyChatCatalog,
+  findDisabledTool,
   findExtensionTools,
+  queryTokens,
   readNativeExtensions,
   renderIndexSection,
-  suggestTools,
+  suggestToolsWithHints,
+  writeSettingName,
 } from "./chat-catalog.js";
 import { finalizeToolResult } from "./hub-tools.js";
 import { truncateText } from "./registry.js";
+import { coerceArgsToSchema, formatSchemaSummary, validateAgainstSchema } from "./schema-validator.js";
 
 /**
  * Bridge between Tool Hub and Roam's built-in chat (Cmd-J, Ask AI on a block).
@@ -41,8 +48,18 @@ const DISCOVERY_TIMEOUT_MS = 10_000;
 const MAX_LOADED_PER_CONVERSATION = 24;
 const MAX_TRACKED_CONVERSATIONS = 200;
 const MAX_TRACKED_REGISTRIES = 4;
+const MAX_TRACE_ENTRIES = 50;
+const MAX_ACTIVE_EXTENSIONS = 4;
+const PRUNE_LOADED_ABOVE = 12;
+const PRUNE_IDLE_TURNS = 4;
 const BLOCK_RUN_UID_RE = /user-authored Roam block with UID `([^`\s]{6,40})`/;
 const READ_ONLY_MESSAGE = "This conversation has read-only access to the graph.";
+// An approval from the confirmation step is good for one run of that exact tool with those
+// exact arguments in that conversation, for this long.
+const CONFIRM_TOKEN_TTL_MS = 30_000;
+const MAX_CONFIRM_KEYS = 200;
+const MAX_TRACE_TOKENS = 16;
+const NO_CONVERSATION = "__none__";
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -51,6 +68,57 @@ function isPlainObject(value) {
 function errorMessage(error) {
   if (error instanceof Error && error.message) return error.message;
   return typeof error === "string" ? error : String(error);
+}
+
+/**
+ * JSON with object keys sorted at every level, so two argument objects that differ only in
+ * key order compare equal. Cycles and values JSON cannot hold become null.
+ */
+export function canonicalJson(value) {
+  const seen = new Set();
+  const walk = (node) => {
+    if (node === null || typeof node === "string" || typeof node === "boolean") return node;
+    if (typeof node === "number") return Number.isFinite(node) ? node : null;
+    if (typeof node !== "object") return null;
+    if (seen.has(node)) return null;
+    seen.add(node);
+    try {
+      if (Array.isArray(node)) return node.map(walk);
+      const out = {};
+      for (const key of Object.keys(node).sort()) {
+        const child = node[key];
+        if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;
+        out[key] = walk(child);
+      }
+      return out;
+    } finally {
+      seen.delete(node);
+    }
+  };
+  try {
+    return JSON.stringify(walk(value)) ?? "null";
+  } catch {
+    return "null";
+  }
+}
+
+/** Whether running this tool needs the person's approval first. */
+export function needsConfirmation(entry) {
+  return Boolean(entry) && (!entry.readOnly || entry.confirm === "always");
+}
+
+function toolSchema(entry) {
+  return entry.validationParameters ?? entry.parameters;
+}
+
+/** The arguments a tool will run with: JSON strings parsed, then coerced to the tool's schema. */
+function normalizeToolArgs(entry, rawArgs) {
+  const args = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
+  try {
+    return coerceArgsToSchema(args, toolSchema(entry)).value;
+  } catch {
+    return args;
+  }
 }
 
 function textResult(value, isError = false) {
@@ -125,6 +193,7 @@ function pageState(win) {
       patches: null,
       trap: null,
       status: { phase: "off" },
+      trace: [],
     };
     Object.defineProperty(win, CHAT_BRIDGE_STATE_KEY, {
       value: state,
@@ -133,6 +202,7 @@ function pageState(win) {
       writable: true,
     });
   }
+  if (!Array.isArray(state.trace)) state.trace = [];
   return state;
 }
 
@@ -169,6 +239,7 @@ export function createChatBridge({
   let nativeCache = { at: 0, tools: [], ready: false };
   let nativeRefreshing = null;
   const warned = new Set();
+  const confirmTokens = new Map();
   const stats = { turns: 0, preloads: 0, finds: 0, calls: 0, blocked: 0, errors: 0 };
 
   function warnOnce(key, error) {
@@ -203,17 +274,42 @@ export function createChatBridge({
 
   // ---- per-conversation memory -------------------------------------------------
 
+  function newConversation() {
+    return {
+      access: undefined,
+      loaded: new Set(),
+      guidesSent: new Set(),
+      offered: new Set(),
+      approved: new Set(),
+      probed: false,
+      turnCount: 0,
+      lastUsedTurn: new Map(),
+      loadedTurn: new Map(),
+      activeExtensions: [],
+      turnHint: "",
+    };
+  }
+
+  // Conversations a previous build of this bridge created on the same page may lack fields.
+  function upgradeConversation(conv) {
+    if (!(conv.offered instanceof Set)) conv.offered = new Set();
+    if (!(conv.approved instanceof Set)) conv.approved = new Set();
+    if (!(conv.lastUsedTurn instanceof Map)) conv.lastUsedTurn = new Map();
+    if (!(conv.loadedTurn instanceof Map)) conv.loadedTurn = new Map();
+    if (!Array.isArray(conv.activeExtensions)) conv.activeExtensions = [];
+    if (typeof conv.turnCount !== "number") conv.turnCount = 0;
+    if (typeof conv.turnHint !== "string") conv.turnHint = "";
+    return conv;
+  }
+
   function conversationState(id) {
-    if (id === undefined || id === null) {
-      return { access: undefined, loaded: new Set(), guidesSent: new Set(), offered: new Set(), approved: new Set() };
-    }
+    if (id === undefined || id === null) return newConversation();
     let conv = state.conversations.get(id);
     if (conv) {
       state.conversations.delete(id);
-      if (!(conv.offered instanceof Set)) conv.offered = new Set();
-      if (!(conv.approved instanceof Set)) conv.approved = new Set();
+      upgradeConversation(conv);
     } else {
-      conv = { access: undefined, loaded: new Set(), guidesSent: new Set(), offered: new Set(), approved: new Set(), probed: false };
+      conv = newConversation();
     }
     state.conversations.set(id, conv);
     while (state.conversations.size > MAX_TRACKED_CONVERSATIONS) {
@@ -223,16 +319,58 @@ export function createChatBridge({
   }
 
   function peekConversation(id) {
-    return id === undefined || id === null ? undefined : state.conversations.get(id);
+    const conv = id === undefined || id === null ? undefined : state.conversations.get(id);
+    return conv ? upgradeConversation(conv) : undefined;
   }
 
   function rememberLoaded(conv, names) {
     for (const name of names) {
       conv.loaded.delete(name);
       conv.loaded.add(name);
+      conv.loadedTurn?.set(name, conv.turnCount ?? 0);
     }
     while (conv.loaded.size > MAX_LOADED_PER_CONVERSATION) {
-      conv.loaded.delete(conv.loaded.values().next().value);
+      const oldest = conv.loaded.values().next().value;
+      conv.loaded.delete(oldest);
+      conv.loadedTurn?.delete(oldest);
+    }
+  }
+
+  // Long chats collect loaded tools; drop the ones nobody used in the last few turns.
+  function pruneLoaded(conv) {
+    if (conv.loaded.size <= PRUNE_LOADED_ABOVE) return;
+    const cutoff = conv.turnCount - PRUNE_IDLE_TURNS;
+    for (const name of [...conv.loaded]) {
+      if (conv.loaded.size <= PRUNE_LOADED_ABOVE) break;
+      const lastTouched = Math.max(conv.lastUsedTurn.get(name) ?? -Infinity, conv.loadedTurn.get(name) ?? -Infinity);
+      if (lastTouched < cutoff) {
+        conv.loaded.delete(name);
+        conv.loadedTurn.delete(name);
+      }
+    }
+  }
+
+  function markUsed(conv, entry) {
+    if (!conv) return;
+    conv.lastUsedTurn.set(entry.chatName, conv.turnCount);
+    conv.activeExtensions = [entry.extensionKey, ...conv.activeExtensions.filter((key) => key !== entry.extensionKey)]
+      .slice(0, MAX_ACTIVE_EXTENSIONS);
+  }
+
+  function forgetApprovals(extensionKeys = null) {
+    for (const conv of state.conversations.values()) {
+      if (!(conv?.approved instanceof Set)) continue;
+      if (extensionKeys === null) conv.approved.clear();
+      else for (const key of extensionKeys) conv.approved.delete(key);
+    }
+  }
+
+  function record(entry) {
+    try {
+      state.trace.push({ at: Date.now(), ...entry });
+      while (state.trace.length > MAX_TRACE_ENTRIES) state.trace.shift();
+    } catch {
+      // Tracing is diagnostic only.
     }
   }
 
@@ -244,14 +382,36 @@ export function createChatBridge({
     const next = buildChatCatalog({
       registryExtensions: snapshot?.extensions ?? [],
       nativeExtensions: readNativeExtensions(nativeTools),
+      nativeMeta: snapshot?.nativeMeta ?? [],
       extensionAPI,
     });
     const changed = next.signature !== catalog.signature;
-    if (changed) catalog = next;
+    if (changed) {
+      // "Allow in this chat" covers the extension as it was approved. Removing or switching
+      // off an extension, or changing its tools or write switch, takes it back.
+      const before = extensionFingerprints(catalog);
+      const after = extensionFingerprints(next);
+      const revoked = [...before.keys()].filter((key) => after.get(key) !== before.get(key));
+      if (revoked.length > 0) forgetApprovals(revoked);
+      catalog = next;
+    }
     if (changed || force) {
       for (const registry of state.registries) installInto(registry);
       setStatus({});
     }
+  }
+
+  function extensionFingerprints(source) {
+    const out = new Map();
+    for (const ext of source.extensions ?? []) {
+      out.set(ext.key, canonicalJson([
+        ext.writeEnabled,
+        ext.hiddenWriteCount,
+        ext.tools.map((tool) => [tool.id, tool.chatName, tool.readOnly, tool.destructive, tool.confirm, tool.validationParameters ?? tool.parameters]),
+        ext.disabledTools.map((tool) => tool.id),
+      ]));
+    }
+    return out;
   }
 
   function fetchNativeTools() {
@@ -322,58 +482,224 @@ export function createChatBridge({
     });
     const usable = load.filter((name) => offered.has(name));
     rememberLoaded(conv, usable);
+    record({
+      kind: "find",
+      conversationId: context?.conversationId ?? null,
+      queryTokens: typeof args?.query === "string" ? queryTokens(catalog, args.query).slice(0, MAX_TRACE_TOKENS) : undefined,
+      names: Array.isArray(args?.names) ? args.names.slice(0, 15) : undefined,
+      loaded: usable,
+      notLoaded: (payload.not_loaded ?? []).map((row) => row.name),
+      disabled: (payload.disabled ?? []).map((row) => row.name),
+    });
     const result = textResult(payload, false);
-    result.details = { found: payload.tools.length };
+    result.details = { found: Array.isArray(payload.tools) ? payload.tools.length : 0 };
     if (usable.length > 0) result.control = { addTools: usable };
     return result;
   }
 
-  async function runTool(chatName, args, context) {
-    stats.calls += 1;
-    const entry = catalog.byName.get(chatName);
-    if (!entry) {
-      return textResult({ error: `${chatName} is no longer available. Call ${FIND_TOOL_NAME} to see what is.` }, true);
+  function disabledMessage(tool) {
+    return `Writing tools are switched off for "${tool.extensionName}". Tell the user to turn on "${writeSettingName(tool.extensionName)}" in Roam Settings → Tool Hub.`;
+  }
+
+  function lookupIn(source, name) {
+    const clean = String(name ?? "").trim().replace(/\*$/, "");
+    if (!clean) return null;
+    const entry = source.byName.get(clean) ?? source.aliases.get(clean);
+    if (entry) return { entry };
+    const off = findDisabledTool(source, clean);
+    return off ? { disabled: off } : null;
+  }
+
+  // A tool registered or switched on after this turn started is not in `catalog` yet. Build a
+  // fresh catalog to find it without reinstalling anything mid-turn.
+  function liveCatalog() {
+    try {
+      const snapshot = getRegistrySnapshot();
+      return buildChatCatalog({
+        registryExtensions: snapshot?.extensions ?? [],
+        nativeExtensions: readNativeExtensions(nativeCache.tools),
+        nativeMeta: snapshot?.nativeMeta ?? [],
+        extensionAPI,
+      });
+    } catch (error) {
+      warnOnce("reading the registry for run_extension_tool failed", error);
+      return null;
     }
-    if (!entry.readOnly && peekConversation(context?.conversationId)?.access === "read") {
-      return textResult({ error: READ_ONLY_MESSAGE }, true);
+  }
+
+  function resolveTarget(name) {
+    const found = lookupIn(catalog, name);
+    if (found?.entry) return found;
+    const live = liveCatalog();
+    return (live ? lookupIn(live, name) : null) ?? found;
+  }
+
+  function confirmKey(conversationId, entry, args) {
+    return `${conversationId ?? NO_CONVERSATION}::${entry.id}::${canonicalJson(args)}`;
+  }
+
+  function liveTokens(key, now) {
+    return (confirmTokens.get(key) ?? []).filter((expiresAt) => expiresAt > now);
+  }
+
+  function grantConfirmation(conversationId, entry, args) {
+    const now = Date.now();
+    const key = confirmKey(conversationId, entry, args);
+    const list = liveTokens(key, now);
+    list.push(now + CONFIRM_TOKEN_TTL_MS);
+    confirmTokens.delete(key);
+    confirmTokens.set(key, list);
+    while (confirmTokens.size > MAX_CONFIRM_KEYS) confirmTokens.delete(confirmTokens.keys().next().value);
+  }
+
+  function consumeConfirmation(conversationId, entry, args) {
+    const key = confirmKey(conversationId, entry, args);
+    const list = liveTokens(key, Date.now());
+    if (list.length === 0) {
+      confirmTokens.delete(key);
+      return false;
     }
-    const toolArgs = isPlainObject(args) ? args : {};
+    list.shift();
+    if (list.length > 0) confirmTokens.set(key, list);
+    else confirmTokens.delete(key);
+    return true;
+  }
+
+  function parseJsonObject(value) {
+    if (typeof value !== "string") return value;
+    const text = value.trim();
+    if (!text.startsWith("{")) return value;
+    try {
+      return JSON.parse(text);
+    } catch {
+      return value;
+    }
+  }
+
+  function validationFailure(entry, detail) {
+    let expectedParams = "";
+    try {
+      expectedParams = formatSchemaSummary(toolSchema(entry));
+    } catch {
+      expectedParams = "";
+    }
+    return {
+      tool: entry.id,
+      code: "validation-failed",
+      error: `Invalid arguments for ${entry.chatName}: ${detail}${expectedParams ? `. Expected parameters: ${expectedParams}` : ""}`,
+      expectedParams,
+    };
+  }
+
+  async function executeChatTool(entry, rawArgs, context, extra, { via = "direct" } = {}) {
+    const conversationId = context?.conversationId ?? extra?.conversationId;
+    const conv = peekConversation(conversationId);
+    if (!entry.readOnly && conv?.access === "read") {
+      record({ kind: "call", conversationId: conversationId ?? null, name: entry.chatName, via, ok: false, code: "read-only" });
+      return textResult({ error: READ_ONLY_MESSAGE, code: "read-only" }, true);
+    }
+    const toolArgs = normalizeToolArgs(entry, rawArgs);
+    // A change runs only with an approval the confirmation step gave for this conversation,
+    // this tool and exactly these arguments; each approval runs once.
+    if (needsConfirmation(entry) && !consumeConfirmation(conversationId, entry, toolArgs)) {
+      stats.blocked += 1;
+      record({ kind: "call", conversationId: conversationId ?? null, name: entry.chatName, via, ok: false, code: "not-confirmed" });
+      return textResult({ error: "This action was not confirmed.", code: "not-confirmed" }, true);
+    }
     let raw;
     try {
-      if (entry.native) {
-        const response = await callNativeTool(entry.id, toolArgs);
-        const value = isPlainObject(response) && "result" in response ? response.result : response;
-        raw = finalizeToolResult(entry.id, value, maxResultChars);
+      if (!isPlainObject(toolArgs)) {
+        raw = validationFailure(entry, "args must be a JSON object");
+      } else if (entry.native) {
+        const validation = validateAgainstSchema(toolArgs, toolSchema(entry));
+        if (!validation.valid) {
+          raw = validationFailure(entry, validation.errors.join("; "));
+        } else {
+          const response = await callNativeTool(entry.id, toolArgs);
+          const result = isPlainObject(response) && "result" in response ? response.result : response;
+          raw = finalizeToolResult(entry.id, result, maxResultChars);
+        }
       } else {
-        raw = await runRegistryTool(entry.id, toolArgs);
+        raw = await runRegistryTool(entry.id, toolArgs, {
+          source: "roam-chat",
+          conversationId,
+          abortSignal: extra?.abortSignal ?? context?.abortSignal,
+        });
       }
     } catch (error) {
       raw = { tool: entry.id, code: "execution-error", error: errorMessage(error) };
     }
     const failed = isPlainObject(raw) && typeof raw.error === "string" && typeof raw.code === "string";
-    if (failed) return textResult({ error: raw.error, code: raw.code }, true);
+    record({
+      kind: "call",
+      conversationId: context?.conversationId ?? null,
+      name: entry.chatName,
+      via,
+      ok: !failed,
+      ...(failed ? { code: raw.code } : {}),
+    });
+    if (failed) {
+      const body = { error: raw.error, code: raw.code };
+      if (typeof raw.expectedParams === "string" && raw.expectedParams) body.expectedParams = raw.expectedParams;
+      return textResult(body, true);
+    }
+    markUsed(conv, entry);
     const body = isPlainObject(raw) && "result" in raw && raw.truncated !== true ? raw.result : raw;
     return textResult(body, false);
   }
 
-  async function beforeTool(call, task, context) {
-    const name = call?.name;
-    if (typeof name !== "string" || !installedNames.has(name)) return undefined;
-    const entry = catalog.byName.get(name);
-    if (!entry || entry.readOnly) return undefined;
+  async function runTool(chatName, args, context, extra) {
+    stats.calls += 1;
+    const entry = catalog.byName.get(chatName);
+    if (!entry) {
+      return textResult({ error: `${chatName} is no longer available. Call ${FIND_TOOL_NAME} to see what is.` }, true);
+    }
+    return executeChatTool(entry, args, context, extra);
+  }
+
+  async function runDispatcher(args, context, extra) {
+    stats.calls += 1;
+    const request = parseJsonObject(args);
+    const name = isPlainObject(request) && typeof request.name === "string" ? request.name.trim() : "";
+    if (!name) {
+      return textResult({
+        error: `${RUN_TOOL_NAME} needs {"name": "<tool name>", "args": {...}}.`,
+        code: "validation-failed",
+        expectedParams: formatSchemaSummary(RUN_TOOL_PARAMETERS),
+      }, true);
+    }
+    const target = resolveTarget(name);
+    if (!target) {
+      record({ kind: "call", conversationId: context?.conversationId ?? null, name, via: RUN_TOOL_NAME, ok: false, code: "tool-not-found" });
+      return textResult({
+        error: `No extension tool is named "${name}". Call ${FIND_TOOL_NAME} to see what is available.`,
+        code: "tool-not-found",
+      }, true);
+    }
+    if (target.disabled) {
+      record({ kind: "call", conversationId: context?.conversationId ?? null, name, via: RUN_TOOL_NAME, ok: false, code: "write-disabled" });
+      return textResult({ error: disabledMessage(target.disabled), code: "write-disabled" }, true);
+    }
+    return executeChatTool(target.entry, parseJsonObject(request.args), context, extra, { via: RUN_TOOL_NAME });
+  }
+
+  async function gateWrite(entry, args, conversationId, signal) {
     try {
-      const conv = peekConversation(task?.conversationId ?? context?.conversationId);
-      if (conv?.access === "read") {
+      const conv = peekConversation(conversationId);
+      if (!entry.readOnly && conv?.access === "read") {
         stats.blocked += 1;
+        record({ kind: "block", conversationId: conversationId ?? null, name: entry.chatName, reason: "read-only" });
         return { block: READ_ONLY_MESSAGE };
       }
-      // Destructive tools and chats this session has not seen configured always ask.
-      const mayRemember = !entry.destructive && Boolean(conv?.access);
+      // Destructive and confirm-always tools, and chats this session has not seen
+      // configured, always ask with Deny / Allow once only.
+      const mayRemember = !entry.destructive && entry.confirm !== "always" && Boolean(conv?.access);
       if (mayRemember && (isChatAutoApproved(entry.extensionKey) || conv.approved?.has(entry.extensionKey))) {
         return undefined;
       }
       if (typeof confirmWrite !== "function") {
         stats.blocked += 1;
+        record({ kind: "block", conversationId: conversationId ?? null, name: entry.chatName, reason: "no-confirm" });
         return { block: "Tool Hub has no way to ask the person to confirm this change, so it was not made." };
       }
       const decision = await confirmWrite({
@@ -382,9 +708,9 @@ export function createChatBridge({
         extensionKey: entry.extensionKey,
         extensionName: entry.extensionName,
         description: entry.shortDescription,
-        args: isPlainObject(call.arguments) ? call.arguments : {},
+        args,
         allowChat: mayRemember,
-        signal: context?.abortSignal ?? task?.signal,
+        signal,
       });
       if (decision === "chat" && mayRemember) {
         if (!(conv.approved instanceof Set)) conv.approved = new Set();
@@ -393,12 +719,47 @@ export function createChatBridge({
       }
       if (decision === "once") return undefined;
       stats.blocked += 1;
+      record({ kind: "block", conversationId: conversationId ?? null, name: entry.chatName, reason: "rejected" });
       return { block: "The user rejected this change." };
     } catch (error) {
       warnOnce("confirming a change failed", error);
       stats.blocked += 1;
+      record({ kind: "block", conversationId: conversationId ?? null, name: entry.chatName, reason: "confirm-failed" });
       return { block: "Tool Hub could not confirm this change with the person, so it was not made." };
     }
+  }
+
+  // Asks when the tool needs it and, on approval, leaves a single-use token for exactly the
+  // arguments the tool will run with.
+  async function confirmCall(entry, rawArgs, conversationId, signal) {
+    if (!needsConfirmation(entry)) return undefined;
+    const args = normalizeToolArgs(entry, rawArgs);
+    const verdict = await gateWrite(entry, args, conversationId, signal);
+    if (!verdict) grantConfirmation(conversationId, entry, args);
+    return verdict;
+  }
+
+  async function beforeTool(call, task, context) {
+    const name = call?.name;
+    if (typeof name !== "string" || !installedNames.has(name)) return undefined;
+    const conversationId = task?.conversationId ?? context?.conversationId;
+    const signal = context?.abortSignal ?? task?.signal;
+    if (name === RUN_TOOL_NAME) {
+      const request = parseJsonObject(call.arguments);
+      const innerName = isPlainObject(request) && typeof request.name === "string" ? request.name.trim() : "";
+      const target = innerName ? resolveTarget(innerName) : null;
+      // Unknown names and bad arguments are reported by the tool itself.
+      if (!target) return undefined;
+      if (target.disabled) {
+        stats.blocked += 1;
+        record({ kind: "block", conversationId: conversationId ?? null, name: target.disabled.chatName, reason: "write-disabled" });
+        return { block: disabledMessage(target.disabled) };
+      }
+      return confirmCall(target.entry, parseJsonObject(request.args), conversationId, signal);
+    }
+    const entry = catalog.byName.get(name);
+    if (!entry) return undefined;
+    return confirmCall(entry, call.arguments, conversationId, signal);
   }
 
   function renderSection(sectionContext) {
@@ -407,6 +768,8 @@ export function createChatBridge({
       return renderIndexSection(catalog, {
         access: conv?.access ?? "edit",
         loadedNames: conv ? [...conv.loaded] : [],
+        activeExtensions: conv?.activeExtensions ?? [],
+        turnHint: conv?.turnHint ?? "",
       });
     } catch (error) {
       warnOnce("rendering the prompt section failed", error);
@@ -415,7 +778,8 @@ export function createChatBridge({
   }
 
   function buildExtension(roamNames) {
-    if (!runtime || catalog.tools.length === 0 || roamNames.has(FIND_TOOL_NAME)) return null;
+    if (!runtime || roamNames.has(FIND_TOOL_NAME)) return null;
+    if (catalog.tools.length === 0 && catalog.disabledTools.length === 0) return null;
     const durable = runtime.durable;
     const names = new Set([FIND_TOOL_NAME]);
     const tools = [{
@@ -427,6 +791,19 @@ export function createChatBridge({
       replay: "safe",
       execute: (args, context) => runFind(args, context),
     }];
+    if (!roamNames.has(RUN_TOOL_NAME)) {
+      names.add(RUN_TOOL_NAME);
+      tools.push({
+        name: RUN_TOOL_NAME,
+        label: "Run extension tool",
+        description: RUN_TOOL_DESCRIPTION,
+        parameters: RUN_TOOL_PARAMETERS,
+        executionMode: "sequential",
+        replay: "unsafe",
+        outputLimits: { maxBytes: 240_000, maxLines: 60_000 },
+        execute: (args, context, extra) => runDispatcher(args, context, extra),
+      });
+    }
     for (const entry of catalog.tools) {
       // Never shadow one of Roam's own tools: a later extension wins on a name clash.
       if (roamNames.has(entry.chatName) || names.has(entry.chatName)) continue;
@@ -440,7 +817,7 @@ export function createChatBridge({
         executionMode: entry.readOnly ? "parallel" : "sequential",
         replay: entry.readOnly ? "safe" : "unsafe",
         outputLimits: { maxBytes: 240_000, maxLines: 60_000 },
-        execute: (args, context) => runTool(entry.chatName, args, context),
+        execute: (args, context, extra) => runTool(entry.chatName, args, context, extra),
       });
     }
     return {
@@ -501,6 +878,9 @@ export function createChatBridge({
     const conv = conversationState(conversation.id);
     conv.access = deriveChatAccess(roamNames);
     conv.offered = new Set();
+    conv.turnHint = "";
+    conv.turnCount += 1;
+    pruneLoaded(conv);
     await refresh();
     if (!attached) return config;
 
@@ -521,20 +901,30 @@ export function createChatBridge({
     const allowed = catalog.tools.filter((tool) => (
       installedNames.has(tool.chatName) && !taken.has(tool.chatName) && (tool.readOnly || conv.access !== "read")
     ));
-    if (allowed.length === 0 || !installedNames.has(FIND_TOOL_NAME)) {
+    if (!installedNames.has(FIND_TOOL_NAME)) {
       conv.offered = new Set();
       return config;
     }
 
     const offeredNames = allowed.map((tool) => tool.chatName);
     conv.offered = new Set(offeredNames);
+    const hubNames = [FIND_TOOL_NAME];
+    if (installedNames.has(RUN_TOOL_NAME) && !taken.has(RUN_TOOL_NAME)) hubNames.push(RUN_TOOL_NAME);
     const next = {
       ...config,
-      tools: [...config.tools, { name: FIND_TOOL_NAME }, ...offeredNames.map((name) => ({ name }))],
+      tools: [...config.tools, ...hubNames.map((name) => ({ name })), ...offeredNames.map((name) => ({ name }))],
     };
+    const loaded = [...conv.loaded].filter((name) => conv.offered.has(name));
     if (config.modelTools === undefined) {
-      const loaded = [...conv.loaded].filter((name) => conv.offered.has(name));
       if (loaded.length > 0) next.modelTools = { add: loaded.map((name) => ({ name })) };
+    } else if (isPlainObject(config.modelTools) && loaded.length > 0) {
+      // Roam set its own model tools for this turn; keep them and add ours.
+      const existing = Array.isArray(config.modelTools.add) ? config.modelTools.add : [];
+      const have = new Set(existing.map((row) => (typeof row === "string" ? row : row?.name)));
+      next.modelTools = {
+        ...config.modelTools,
+        add: [...existing, ...loaded.filter((name) => !have.has(name)).map((name) => ({ name }))],
+      };
     }
     return next;
   }
@@ -552,20 +942,43 @@ export function createChatBridge({
   }
 
   async function preload(conversation, input, context, originalConfigure) {
-    if (!isAutoLoadEnabled() || input?.type !== "input" || catalog.tools.length === 0) return;
+    if (input?.type !== "input") return;
+    if (catalog.tools.length === 0 && catalog.disabledTools.length === 0) return;
     const conv = peekConversation(conversation.id);
     if (!conv?.access) return;
     const offered = conv.offered instanceof Set ? conv.offered : new Set();
-    if (offered.size === 0) return;
     let text = extractText(input.content);
     const blockRun = BLOCK_RUN_UID_RE.exec(text);
     // Ask AI on a block wraps the request in fixed wording; only the block's own text
     // says what the person wants.
     if (blockRun) text = String(readBlockText(blockRun[1]) ?? "");
     if (!text.trim()) return;
-    const picks = suggestTools(catalog, text, { access: conv.access, exclude: [...conv.loaded], max: MAX_PRELOAD })
-      .map((tool) => tool.chatName)
-      .filter((name) => offered.has(name) && installedNames.has(name));
+    const autoLoad = isAutoLoadEnabled();
+    const hints = suggestToolsWithHints(catalog, text, {
+      access: conv.access,
+      exclude: [...conv.loaded],
+      max: MAX_PRELOAD,
+      activeExtensions: conv.activeExtensions,
+    });
+    const match = hints.disabledMatch;
+    if (match) {
+      const sample = match.tools.length > 0 ? ` (${match.tools.join(", ")})` : "";
+      conv.turnHint = `This request matches ${match.extensionName} writing tools${sample} that are switched off. Tell the person to turn on "${match.settingName}" in Roam Settings → Tool Hub; do not imitate those tools with hand-written blocks.`;
+    }
+    const picks = autoLoad
+      ? hints.tools.map((tool) => tool.chatName).filter((name) => offered.has(name) && installedNames.has(name))
+      : [];
+    record({
+      kind: "preload",
+      conversationId: conversation.id ?? null,
+      mode: hints.mode,
+      autoLoad,
+      picks,
+      top: hints.topMatches,
+      disabled: match ? { extension: match.extensionName, tools: match.tools } : null,
+      promptChars: text.length,
+      tokens: hints.tokens.slice(0, MAX_TRACE_TOKENS),
+    });
     if (picks.length === 0) return;
     rememberLoaded(conv, picks);
     const activeLoaded = [...conv.loaded].filter((name) => {
@@ -830,6 +1243,9 @@ export function createChatBridge({
         state.installed.delete(registry);
       }
       installedNames = new Set();
+      confirmTokens.clear();
+      forgetApprovals();
+      state.trace = [];
       removeRuntimeTrap();
       restorePatches();
       runtime = null;
@@ -840,6 +1256,9 @@ export function createChatBridge({
     refresh: (options) => (attached ? refresh({ force: true, ...options }) : Promise.resolve()),
 
     status: () => state.status,
+
+    /** Recent preload, find, call and block decisions, oldest first (a copy). */
+    trace: () => [...state.trace],
 
     get attached() {
       return attached;
